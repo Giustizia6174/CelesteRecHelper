@@ -6,6 +6,9 @@ public sealed record RouteMergeRequest
     public required Guid JobId { get; init; }
     public required Guid RouteId { get; init; }
     public required string MapName { get; init; }
+    public string? MapSid { get; init; }
+    public int AreaMode { get; init; }
+    public DateTimeOffset? RouteCreatedAtUtc { get; init; }
     public required string OutputPath { get; init; }
     public bool Partial { get; init; }
     public int Crf { get; init; } = 20;

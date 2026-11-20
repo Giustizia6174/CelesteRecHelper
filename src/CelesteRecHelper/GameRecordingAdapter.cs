@@ -65,7 +65,7 @@ internal sealed class GameRecordingAdapter : IAsyncDisposable
         var settings = CelesteRecHelperModule.Settings;
         var run = new RouteRun(store, mediaWorker, session, identity,
             Dialog.Clean(AreaData.Get(session.Area).Name), settings.ObsHost, settings.ObsPort,
-            settings.ObsPassword, settings.OutputDirectory, closing);
+            settings.ObsPassword, settings.OutputDirectory, settings.CompletionTailSeconds, closing);
         current = displayed = run;
     }
 
@@ -214,17 +214,18 @@ internal sealed class GameRecordingAdapter : IAsyncDisposable
         private int reportedFailedCuts;
         public Session GameSession { get; private set; }
         public RouteIdentity Identity { get; }
-        public GameplayEventGate Gate { get; } = new(Stopwatch.Frequency);
+        public GameplayEventGate Gate { get; }
         public bool Ready => Volatile.Read(ref scheduler) is not null;
         public bool ClosedAfterCompletion { get; private set; }
 
         public RouteRun(ManifestStore store, MediaWorkerClient mediaWorker, Session gameSession, RouteIdentity identity, string name,
-            string host, int port, string password, string directory, Task previousClose)
+            string host, int port, string password, string directory, int completionTailSeconds, Task previousClose)
         {
             this.store = store;
             this.mediaWorker = mediaWorker;
             GameSession = gameSession;
             Identity = identity;
+            Gate = new GameplayEventGate(Stopwatch.Frequency, completionTailSeconds);
             startup = Task.Run(async () =>
             {
                 RouteManifest? createdRoute = null;

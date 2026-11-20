@@ -26,8 +26,10 @@ public sealed class SegmentCutter(string ffmpeg, string ffprobe)
         ValidateRequest(request);
         var sourcePath = Path.GetFullPath(request.SourcePath);
         if (!File.Exists(sourcePath)) throw new FileNotFoundException("The replay source does not exist.", sourcePath);
-        var outputDirectory = Path.Combine(request.OutputDirectory, "CelesteRecHelper",
-            $"{SafeName(request.MapName)}_{request.RouteId.ToString("N")[..8]}");
+        var routeDirectory = request.MapSid is { Length: > 0 } && request.RouteCreatedAtUtc is { } createdAtUtc
+            ? RouteNaming.RouteStem(request.MapName, request.MapSid, request.AreaMode, createdAtUtc)
+            : $"{SafeName(request.MapName)}_{request.RouteId.ToString("N")[..8]}";
+        var outputDirectory = Path.Combine(request.OutputDirectory, "CelesteRecHelper", routeDirectory);
         Directory.CreateDirectory(outputDirectory);
         // A worker may outlive a crashed game. Serialize retries across processes as well as within the mod.
         var lockPath = Path.Combine(outputDirectory, $".{request.SaveRequestId:N}.lock");

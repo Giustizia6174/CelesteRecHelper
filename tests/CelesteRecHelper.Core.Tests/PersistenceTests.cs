@@ -38,6 +38,25 @@ public sealed class PersistenceTests : IDisposable
     }
 
     [Fact]
+    public void NewRoutesUseReadableDirectoriesAndLegacyRoutesStayInPlace()
+    {
+        var route = workspace.NewRoute();
+        workspace.Store.Save(route);
+        var readablePath = workspace.Store.GetManifestPath(route.RouteId);
+        Assert.Contains("遗忘之城_1A_", readablePath, StringComparison.Ordinal);
+        Assert.DoesNotContain(route.RouteId.ToString("N"), readablePath, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains(route.RouteId, workspace.Store.EnumerateRouteIds());
+
+        var legacy = workspace.NewRoute();
+        var legacyPath = Path.Combine(workspace.Store.RoutesDirectory, legacy.RouteId.ToString("N"), "manifest.json");
+        AtomicJsonFile.Write(legacyPath, legacy);
+        legacy = legacy with { MapName = "旧路线" };
+        workspace.Store.Save(legacy);
+        Assert.Equal(legacyPath, workspace.Store.GetManifestPath(legacy.RouteId));
+        Assert.Contains(legacy.RouteId, workspace.Store.EnumerateRouteIds());
+    }
+
+    [Fact]
     public void FailedSerializationLeavesThePreviousDocumentIntactAndRemovesTemporaryFile()
     {
         var path = Path.Combine(workspace.Root, "atomic.json");

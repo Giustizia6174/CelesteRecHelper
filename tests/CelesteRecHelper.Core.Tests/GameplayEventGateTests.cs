@@ -51,10 +51,19 @@ public sealed class GameplayEventGateTests
         Assert.True(gate.TryBeginCompletion(500, true));
         Assert.False(gate.TryBeginCompletion(600, true));
         Assert.False(gate.Observe(700, true, true).ConfirmEnd);
-        Assert.False(gate.TryFinishCompletion(3499));
-        Assert.True(gate.TryFinishCompletion(3500));
-        Assert.False(gate.TryFinishCompletion(3501));
+        Assert.False(gate.TryFinishCompletion(5499));
+        Assert.True(gate.TryFinishCompletion(5500));
+        Assert.False(gate.TryFinishCompletion(5101));
         Assert.True(gate.Closed);
+    }
+
+    [Fact]
+    public void AConfiguredCompletionTailOverridesTheDefault()
+    {
+        var gate = new GameplayEventGate(1000, 7);
+        Assert.True(gate.TryBeginCompletion(100, true));
+        Assert.False(gate.TryFinishCompletion(7099));
+        Assert.True(gate.TryFinishCompletion(7100));
     }
 
     [Fact]
@@ -66,7 +75,7 @@ public sealed class GameplayEventGateTests
         gate.OnExit(completionExit: true);
         Assert.True(gate.Completing);
         Assert.False(gate.Closed);
-        Assert.True(gate.TryFinishCompletion(3100));
+        Assert.True(gate.TryFinishCompletion(5100));
     }
 
     [Fact]
@@ -89,7 +98,7 @@ public sealed class GameplayEventGateTests
         var gate = new GameplayEventGate(1000);
         Assert.True(gate.TryBeginCompletion(100, true));
         Assert.False(gate.HasLife);
-        Assert.True(gate.TryFinishCompletion(3100));
+        Assert.True(gate.TryFinishCompletion(5100));
         Assert.False(gate.HasLife);
     }
 }

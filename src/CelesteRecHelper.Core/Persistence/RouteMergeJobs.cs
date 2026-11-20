@@ -31,13 +31,14 @@ public sealed class RouteMergeJobs(ManifestStore store)
         if (crf is < 0 or > 51) throw new ArgumentOutOfRangeException(nameof(crf));
         var jobId = Guid.NewGuid();
         var partial = route.Status != RouteStatus.Completed;
-        var name = new string(route.MapName.Select(c => Path.GetInvalidFileNameChars().Contains(c) || char.IsControl(c) ? '_' : c).ToArray()).Trim();
-        if (string.IsNullOrWhiteSpace(name)) name = "map";
+        var stem = RouteNaming.RouteStem(route);
+        var completedDirectory = Path.Combine(route.ObsSessions[^1].OutputDirectory, "CelesteRecHelper", "Completed");
+        var outputPath = NextOutputPath(completedDirectory, stem, partial);
         var request = new RouteMergeRequest
         {
-            JobId = jobId, RouteId = route.RouteId, MapName = route.MapName, Partial = partial, Crf = crf,
-            OutputPath = Path.Combine(route.ObsSessions[^1].OutputDirectory, "CelesteRecHelper", "Completed",
-                $"{name}_{route.RouteId.ToString("N")[..8]}_{jobId.ToString("N")[..8]}{(partial ? "_partial" : "")}.mkv"),
+            JobId = jobId, RouteId = route.RouteId, MapName = route.MapName, MapSid = route.MapSid,
+            AreaMode = route.AreaMode, RouteCreatedAtUtc = route.CreatedAtUtc, Partial = partial, Crf = crf,
+            OutputPath = outputPath,
             Clips = route.Segments.Select((segment, index) => new RouteMergeClip
             {
                 SegmentId = segment.Id, Sequence = index + 1,
@@ -54,6 +55,17 @@ public sealed class RouteMergeJobs(ManifestStore store)
         };
         store.SaveJobStatus(status);
         return status;
+    }
+
+    private static string NextOutputPath(string directory, string stem, bool partial)
+    {
+        Directory.CreateDirectory(directory);
+        var suffix = partial ? "_partial" : string.Empty;
+        var baseName = stem + suffix;
+        var candidate = Path.Combine(directory, baseName + ".mkv");
+        for (var version = 2; File.Exists(candidate); version++)
+            candidate = Path.Combine(directory, $"{baseName}-{version:00}.mkv");
+        return candidate;
     }
 
     public static bool IsRunning(BackgroundJobStatus job)

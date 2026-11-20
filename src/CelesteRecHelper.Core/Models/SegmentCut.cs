@@ -10,6 +10,9 @@ public sealed record SegmentCutRequest
     public required string SourcePath { get; init; }
     public required string OutputDirectory { get; init; }
     public required string MapName { get; init; }
+    public string? MapSid { get; init; }
+    public int AreaMode { get; init; }
+    public DateTimeOffset? RouteCreatedAtUtc { get; init; }
     public required long ClockFrequency { get; init; }
     public required long SaveRequestedAtTimestamp { get; init; }
     public List<SegmentCutItem> Segments { get; init; } = [];

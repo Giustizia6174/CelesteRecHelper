@@ -17,6 +17,12 @@ public sealed class CelesteRecHelperModuleSettings : EverestModuleSettings
     [DefaultButtonBinding((Buttons)0, Keys.F9)]
     public ButtonBinding Undo { get; set; } = new();
 
+    [SettingName("modoptions_celesterechelper_completiontail")]
+    [SettingSubText("modoptions_celesterechelper_completiontail_help")]
+    [SettingRange(3, 15, true)]
+    [SettingNumberInput(false, 1)]
+    public int CompletionTailSeconds { get; set; } = 5;
+
     [SettingName("modoptions_celesterechelper_obshost")]
     [SettingMaxLength(255)]
     public string ObsHost { get; set; } = "127.0.0.1";

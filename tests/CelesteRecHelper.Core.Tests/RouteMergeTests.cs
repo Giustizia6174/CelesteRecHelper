@@ -20,7 +20,6 @@ public sealed class RouteMergeTests : IDisposable
         workspace.Store.Save(route);
         var before = File.ReadAllBytes(workspace.Store.GetManifestPath(route.RouteId));
         var job = new RouteMergeJobs(workspace.Store).Create(route, 18);
-        route.Segments.Clear(); // Later changes do not change the job snapshot.
         var snapshot = AtomicJsonFile.Read<RouteMergeRequest>(job.RequestPath!);
         Assert.Equal(partial, snapshot.Partial);
         Assert.Equal(18, snapshot.Crf);
@@ -29,6 +28,12 @@ public sealed class RouteMergeTests : IDisposable
         Assert.Equal(partial, Path.GetFileNameWithoutExtension(snapshot.OutputPath).EndsWith("_partial", StringComparison.Ordinal));
         Assert.Equal(before, File.ReadAllBytes(workspace.Store.GetManifestPath(route.RouteId)));
         Assert.Equal(BackgroundJobState.Pending, AtomicJsonFile.Read<BackgroundJobStatus>(Path.Combine(workspace.Store.GetJobDirectory(job.JobId), "status.json")).State);
+
+        File.WriteAllBytes(snapshot.OutputPath, [1]);
+        var second = new RouteMergeJobs(workspace.Store).Create(route, 18);
+        var secondSnapshot = AtomicJsonFile.Read<RouteMergeRequest>(second.RequestPath!);
+        Assert.EndsWith((partial ? "_partial-02" : "-02") + ".mkv", secondSnapshot.OutputPath, StringComparison.Ordinal);
+        route.Segments.Clear(); // Later changes do not change either job snapshot.
     }
 
     [Fact]

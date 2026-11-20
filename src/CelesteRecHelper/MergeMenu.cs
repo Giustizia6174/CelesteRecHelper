@@ -36,7 +36,7 @@ internal sealed class MergeMenu(ManifestStore store, string executable) : IDispo
         var select = new TextMenu.Slider(Dialog.Clean("rechelper_merge_route"), index =>
         {
             var route = routes[index];
-            return $"{route.MapName} [{route.RouteId.ToString("N")[..8]}] " + Dialog.Clean("rechelper_route_" + route.Status.ToString().ToLowerInvariant());
+            return $"{RouteNaming.DisplayName(route)} " + Dialog.Clean("rechelper_route_" + route.Status.ToString().ToLowerInvariant());
         }, 0, routes.Count - 1, 0);
         menu.Add(select);
         menu.Add(status);

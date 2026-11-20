@@ -6,7 +6,7 @@ public sealed record GameplayFrameActions(bool StartLife, bool ConfirmEnd, bool 
 public sealed class GameplayEventGate
 {
     public const double EndDebounceSeconds = 0.15;
-    public const double CompletionTailSeconds = 3;
+    public const double CompletionTailSeconds = 5;
     private readonly long debounceTicks;
     private readonly long tailTicks;
     private long? lastEnd;
@@ -16,11 +16,13 @@ public sealed class GameplayEventGate
     public bool Completing => completionDue is not null;
     public bool Closed { get; private set; }
 
-    public GameplayEventGate(long clockFrequency)
+    public GameplayEventGate(long clockFrequency, double completionTailSeconds = CompletionTailSeconds)
     {
         if (clockFrequency <= 0) throw new ArgumentOutOfRangeException(nameof(clockFrequency));
+        if (!double.IsFinite(completionTailSeconds) || completionTailSeconds is < 1 or > 60)
+            throw new ArgumentOutOfRangeException(nameof(completionTailSeconds));
         debounceTicks = (long)Math.Ceiling(clockFrequency * EndDebounceSeconds);
-        tailTicks = (long)Math.Ceiling(clockFrequency * CompletionTailSeconds);
+        tailTicks = (long)Math.Ceiling(clockFrequency * completionTailSeconds);
     }
 
     public GameplayFrameActions Observe(long timestamp, bool gameplayStable, bool endPressed)

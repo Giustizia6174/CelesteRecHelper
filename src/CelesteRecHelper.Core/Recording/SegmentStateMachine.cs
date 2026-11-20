@@ -181,7 +181,8 @@ public sealed class SegmentStateMachine
         {
             RouteId = route.RouteId, SaveRequestId = request.Id, SourceMediaId = source.Id,
             ObsSessionId = session.Id, SourcePath = source.FilePath, OutputDirectory = session.OutputDirectory,
-            MapName = route.MapName, ClockFrequency = frequency,
+            MapName = route.MapName, MapSid = route.MapSid, AreaMode = route.AreaMode,
+            RouteCreatedAtUtc = route.CreatedAtUtc, ClockFrequency = frequency,
             SaveRequestedAtTimestamp = request.RequestedAtTimestamp, Segments = segments
         };
     }

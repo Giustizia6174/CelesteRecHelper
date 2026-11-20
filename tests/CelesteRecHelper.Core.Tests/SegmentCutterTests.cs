@@ -20,7 +20,8 @@ public sealed class SegmentCutterTests : IDisposable
         {
             RouteId = Guid.NewGuid(), SaveRequestId = Guid.NewGuid(), SourceMediaId = Guid.NewGuid(),
             ObsSessionId = Guid.NewGuid(), SourcePath = source, OutputDirectory = workspace.VideoDirectory,
-            MapName = "Map: test", ClockFrequency = 1000, SaveRequestedAtTimestamp = 5000,
+            MapName = "Map: test", MapSid = "Celeste/1-ForsakenCity", AreaMode = 0,
+            RouteCreatedAtUtc = DateTimeOffset.UtcNow, ClockFrequency = 1000, SaveRequestedAtTimestamp = 5000,
             Segments = [new SegmentCutItem
             {
                 SegmentId = Guid.NewGuid(), Sequence = 1, StartTimestamp = 2000, EndTimestamp = 3500
@@ -32,6 +33,7 @@ public sealed class SegmentCutterTests : IDisposable
         var item = Assert.Single(result.Segments);
         Assert.True(item.Succeeded, item.Error);
         Assert.True(File.Exists(item.FilePath));
+        Assert.Contains("_1A_", item.FilePath, StringComparison.Ordinal);
         Assert.NotNull(item.Probe);
         Assert.InRange(item.Probe!.DurationSeconds, 1.45, 2.8);
         Assert.InRange(item.EndSeconds!.Value - item.StartSeconds!.Value, 1.499, 1.501);

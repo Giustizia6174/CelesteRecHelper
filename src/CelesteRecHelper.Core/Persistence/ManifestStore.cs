@@ -1,3 +1,4 @@
+using System.Text.Json;
 using CelesteRecHelper.Core.Models;
 
 namespace CelesteRecHelper.Core.Persistence;
@@ -17,7 +18,7 @@ public sealed class ManifestStore
     }
 
     public string GetManifestPath(Guid routeId) =>
-        Path.Combine(RoutesDirectory, routeId.ToString("N"), "manifest.json");
+        FindExistingManifestPath(routeId) ?? LegacyManifestPath(routeId);
 
     public RouteManifest Load(Guid routeId)
     {
@@ -32,7 +33,8 @@ public sealed class ManifestStore
     {
         Validate(route);
         route.UpdatedAtUtc = DateTimeOffset.UtcNow;
-        AtomicJsonFile.Write(GetManifestPath(route.RouteId), route);
+        var path = FindExistingManifestPath(route.RouteId) ?? NewManifestPath(route);
+        AtomicJsonFile.Write(path, route);
     }
 
     /// <summary>Delete a closed route only when its OBS sessions stopped and it has no recoverable work or media.</summary>
@@ -54,12 +56,26 @@ public sealed class ManifestStore
 
     public IEnumerable<Guid> EnumerateRouteIds()
     {
-        if (!Directory.Exists(RoutesDirectory))
-            yield break;
+        var ids = new HashSet<Guid>();
+        if (!Directory.Exists(RoutesDirectory)) return ids;
+
+        // Keep recognizing the original routes/<guid>/manifest.json layout even if its JSON is damaged.
         foreach (var directory in Directory.EnumerateDirectories(RoutesDirectory).Order(StringComparer.Ordinal))
             if (Guid.TryParseExact(Path.GetFileName(directory), "N", out var routeId) &&
                 File.Exists(Path.Combine(directory, "manifest.json")))
-                yield return routeId;
+                ids.Add(routeId);
+
+        // New routes use a readable directory name; the manifest remains the source of the stable ID.
+        foreach (var path in EnumerateManifestPaths())
+        {
+            try
+            {
+                var route = AtomicJsonFile.Read<RouteManifest>(path);
+                if (route.RouteId != Guid.Empty) ids.Add(route.RouteId);
+            }
+            catch (Exception e) when (e is JsonException or InvalidDataException or IOException or UnauthorizedAccessException) { }
+        }
+        return ids.OrderBy(id => id.ToString("N"), StringComparer.Ordinal);
     }
 
     public void SaveObsRecovery(ObsDirectoryRecoveryRecord record) => AtomicJsonFile.Write(ObsRecoveryPath, record);
@@ -76,6 +92,43 @@ public sealed class ManifestStore
 
     public IEnumerable<string> EnumerateJobStatusPaths() => Directory.Exists(JobsDirectory)
         ? Directory.EnumerateFiles(JobsDirectory, "status.json", SearchOption.AllDirectories)
+        : [];
+
+    private string LegacyManifestPath(Guid routeId) =>
+        Path.Combine(RoutesDirectory, routeId.ToString("N"), "manifest.json");
+
+    private string? FindExistingManifestPath(Guid routeId)
+    {
+        var legacy = LegacyManifestPath(routeId);
+        if (File.Exists(legacy)) return legacy;
+
+        foreach (var path in EnumerateManifestPaths())
+        {
+            try
+            {
+                var route = AtomicJsonFile.Read<RouteManifest>(path);
+                if (route.RouteId == routeId) return path;
+            }
+            catch (Exception e) when (e is JsonException or InvalidDataException or IOException or UnauthorizedAccessException) { }
+        }
+        return null;
+    }
+
+    private string NewManifestPath(RouteManifest route)
+    {
+        var stem = RouteNaming.RouteStem(route);
+        var directory = Path.Combine(RoutesDirectory, stem);
+        var candidate = Path.Combine(directory, "manifest.json");
+        if (!File.Exists(candidate)) return candidate;
+
+        var disambiguated = Path.Combine(RoutesDirectory, $"{stem}_{route.RouteId:N}"[..(stem.Length + 1 + 8)], "manifest.json");
+        return File.Exists(disambiguated)
+            ? Path.Combine(RoutesDirectory, $"{stem}_{route.RouteId:N}", "manifest.json")
+            : disambiguated;
+    }
+
+    private IEnumerable<string> EnumerateManifestPaths() => Directory.Exists(RoutesDirectory)
+        ? Directory.EnumerateFiles(RoutesDirectory, "manifest.json", SearchOption.AllDirectories)
         : [];
 
     private static void Validate(RouteManifest route)

@@ -22,5 +22,11 @@ public sealed record BackgroundJobStatus
     public string Kind { get; init; } = "unknown";
     public string? RequestPath { get; init; }
     public string? ResultPath { get; init; }
+    public string? Phase { get; init; }
+    public int CompletedSegments { get; init; }
+    public int TotalSegments { get; init; }
+    public double Progress { get; init; }
+    public int? WorkerProcessId { get; init; }
+    public DateTimeOffset? WorkerStartedAtUtc { get; init; }
     public DateTimeOffset UpdatedAtUtc { get; init; } = DateTimeOffset.UtcNow;
 }

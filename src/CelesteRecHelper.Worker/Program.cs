@@ -11,6 +11,7 @@ if (args.Length == 0 || args is ["--help"] or ["-h"])
     Console.WriteLine("CelesteRecHelper.Worker — stage 4");
     Console.WriteLine("routes <data-directory>");
     Console.WriteLine("probe <video> [--ffprobe <executable>] [--output <json>]");
+    Console.WriteLine("merge-route <jobs/<job-id>/request.json> [--ffmpeg <executable>] [--ffprobe <executable>]");
     Console.WriteLine("cut-segments <request.json> [--ffmpeg <executable>] [--ffprobe <executable>] [--output <json>]");
     Console.WriteLine("obs-check [--endpoint <ws://host:port>] [--password-env <variable>]");
     Console.WriteLine("obs-save --data-dir <Saves/CelesteRecHelper directory> [--endpoint <uri>] [--password-env <variable>] [--wait-seconds <seconds>]");
@@ -37,6 +38,7 @@ try
     {
         "routes" => Array.Empty<string>(),
         "probe" => ["--ffprobe", "--output"],
+        "merge-route" => ["--ffmpeg", "--ffprobe"],
         "cut-segments" => ["--ffmpeg", "--ffprobe", "--output"],
         "obs-check" => ["--endpoint", "--password-env"],
         "verify-handoff" => ["--ffmpeg", "--ffprobe", "--output"],
@@ -63,6 +65,13 @@ try
             OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
             throw new ArgumentException("Output JSON must not overwrite the input video.");
         result = await new MediaProbe(Option("--ffprobe", MediaProbe.FindExecutable())).ProbeAsync(positional[0], shutdown.Token);
+    }
+    else if (args[0] == "merge-route" && positional.Count == 1)
+    {
+        // Encoding may outlive the game; this command has no fixed 30-minute deadline.
+        shutdown.CancelAfter(Timeout.InfiniteTimeSpan);
+        result = await new RouteMergeJob(Option("--ffmpeg", SegmentCutter.FindExecutable()),
+            Option("--ffprobe", MediaProbe.FindExecutable())).RunAsync(positional[0], shutdown.Token);
     }
     else if (args[0] == "cut-segments" && positional.Count == 1)
     {

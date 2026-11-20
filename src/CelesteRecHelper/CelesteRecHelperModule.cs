@@ -11,6 +11,7 @@ public sealed class CelesteRecHelperModule : EverestModule
     public RecoveryReport? Recovery { get; private set; }
     private ObsMenu? obsMenu;
     private GameRecordingAdapter? recording;
+    private MergeMenu? mergeMenu;
 
     public CelesteRecHelperModule() => Instance = this;
 
@@ -22,8 +23,9 @@ public sealed class CelesteRecHelperModule : EverestModule
             Manifests = new ManifestStore(Path.Combine(Everest.PathSettings, "CelesteRecHelper"));
             Recovery = new StartupRecovery(Manifests).Recover();
             obsMenu = new ObsMenu(this);
-            recording = new GameRecordingAdapter(Manifests,
-                Path.Combine(Metadata.PathDirectory, "worker", "CelesteRecHelper.Worker.exe"));
+            var worker = Path.Combine(Metadata.PathDirectory, "worker", "CelesteRecHelper.Worker.exe");
+            mergeMenu = new MergeMenu(Manifests, worker);
+            recording = new GameRecordingAdapter(Manifests, worker);
             Logger.Log(LogLevel.Info, "CelesteRecHelper",
                 $"Manifest storage initialized. Data: {Manifests.RootDirectory}; interrupted routes: " +
                 $"{Recovery.InterruptedRoutes.Count}; recovered saves: {Recovery.RecoveredSaves}; " +
@@ -45,6 +47,7 @@ public sealed class CelesteRecHelperModule : EverestModule
     {
         base.CreateModMenuSection(menu, inGame, snapshot);
         obsMenu?.AddTo(menu);
+        mergeMenu?.AddTo(menu);
     }
 
     public override void Unload()
@@ -53,6 +56,8 @@ public sealed class CelesteRecHelperModule : EverestModule
         recording = null;
         obsMenu?.DisposeAsync().AsTask().GetAwaiter().GetResult();
         obsMenu = null;
+        mergeMenu?.Dispose();
+        mergeMenu = null;
         Recovery = null;
         Manifests = null;
     }

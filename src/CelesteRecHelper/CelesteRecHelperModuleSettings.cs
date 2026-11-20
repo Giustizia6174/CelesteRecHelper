@@ -42,6 +42,12 @@ public sealed class CelesteRecHelperModuleSettings : EverestModuleSettings
                 ObsPassword, value => ObsPassword = value, 256, 0)));
     }
 
+    [SettingName("modoptions_celesterechelper_mergecrf")]
+    [SettingSubText("modoptions_celesterechelper_mergecrf_help")]
+    [SettingRange(0, 51, true)]
+    [SettingNumberInput(false, 2)]
+    public int MergeCrf { get; set; } = 20;
+
     [SettingName("modoptions_celesterechelper_outputdirectory")]
     [SettingSubText("modoptions_celesterechelper_outputdirectory_help")]
     [SettingMaxLength(1024)]

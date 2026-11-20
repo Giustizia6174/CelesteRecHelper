@@ -16,3 +16,6 @@ tools/*.dll
 *.mov
 .rechelper/
 Saves/
+
+# 本地实机核查记录
+docs/validation/

@@ -11,6 +11,29 @@ public sealed class ObsCaptureTests : IDisposable
     public void Dispose() => workspace.Dispose();
 
     [Fact]
+    public async Task ReplayStartupWaitsForTheCrashGuardAndDoesNotStartIfItCannotArm()
+    {
+        var backend = new FakeOutputs(workspace);
+        await using var server = await ObsTestServer.StartAsync(backend.RunAsync);
+        await using var client = new ObsWebSocketClient(server.Endpoint);
+        await client.ConnectAsync();
+        var capture = new ObsCaptureSession(new ObsApi(client), workspace.Store);
+        var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var starting = capture.StartAsync(server.Endpoint.AbsoluteUri, startReplayBuffer: async (_, ct) =>
+        {
+            entered.SetResult();
+            await ready.Task.WaitAsync(ct);
+        });
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.DoesNotContain("StartReplayBuffer", backend.Commands);
+        ready.SetException(new IOException("Guard could not start"));
+        await Assert.ThrowsAsync<IOException>(() => starting);
+        Assert.DoesNotContain("StartReplayBuffer", backend.Commands);
+        Assert.False(capture.OwnsReplayBuffer);
+    }
+
+    [Fact]
     public async Task SavesOnlyNewExpectedFilesAndRestoresBothDirectories()
     {
         var backend = new FakeOutputs(workspace) { SendWrongPathFirst = true };

@@ -201,6 +201,7 @@ internal sealed class GameRecordingAdapter : IAsyncDisposable
         private readonly Task startup;
         private ObsWebSocketClient? client;
         private ObsCaptureSession? capture;
+        private ObsReplayGuardClient? replayGuard;
         private ReplaySaveScheduler? scheduler;
         private RecordingFailure? localFailure;
         private string notice = "rechelper_recording_connecting";
@@ -257,7 +258,17 @@ internal sealed class GameRecordingAdapter : IAsyncDisposable
                             key, "The current OBS replay configuration is unavailable or unsupported."));
                         return;
                     }
-                    var diagnostics = await capture.StartAsync(this.endpoint, directory, startupCancellation.Token).ConfigureAwait(false);
+                    var diagnostics = await capture.StartAsync(this.endpoint, directory, startupCancellation.Token,
+                        startReplayBuffer: async (profile, ct) =>
+                        {
+                            replayGuard = await mediaWorker.StartReplayGuardAsync(this.endpoint, password, profile, error =>
+                            {
+                                SetFailure(RecordingFailureClassifier.Classify(error, RecordingFailureStage.Stop));
+                                if (!closed && Volatile.Read(ref scheduler) is { } active)
+                                    Observe(active.SuspendAsync(error));
+                            }, ct).ConfigureAwait(false);
+                            Logger.Log(LogLevel.Info, "CelesteRecHelper", $"Route {routeId:N}: crash replay guard ready.");
+                        }).ConfigureAwait(false);
                     startupCancellation.Token.ThrowIfCancellationRequested();
                     var session = new ObsSession
                     {
@@ -299,6 +310,9 @@ internal sealed class GameRecordingAdapter : IAsyncDisposable
                             captureStopped = true;
                         }
                         catch (Exception e) { SetFailure(RecordingFailureClassifier.Classify(e, RecordingFailureStage.Stop)); }
+                        // Startup has no in-flight saves. The independent owner can stop its buffer even
+                        // when the game's own OBS connection could not finish startup cleanup.
+                        if (replayGuard is not null) await replayGuard.ReleaseAsync().ConfigureAwait(false);
 
                         if (captureStopped && createdRoute is not null && createdObsSession is not null)
                         {
@@ -462,6 +476,8 @@ internal sealed class GameRecordingAdapter : IAsyncDisposable
                 }
                 catch (Exception e) { SetFailure(active.Snapshot.Failure ?? RecordingFailureClassifier.Classify(e, RecordingFailureStage.Stop)); }
             }
+            if (schedulerStoppedCleanly && replayGuard is not null)
+                await replayGuard.ReleaseAsync().ConfigureAwait(false);
             if (client is not null)
             {
                 client.StateChanged -= OnConnectionState;

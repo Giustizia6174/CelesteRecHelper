@@ -42,7 +42,8 @@ public sealed class ObsCaptureSession(ObsApi api, ManifestStore store)
         return null;
     }
 
-    public async Task<ObsDiagnostics> StartAsync(string endpoint, string? customDirectory = null, CancellationToken ct = default)
+    public async Task<ObsDiagnostics> StartAsync(string endpoint, string? customDirectory = null, CancellationToken ct = default,
+        Func<string, CancellationToken, Task>? startReplayBuffer = null)
     {
         await operation.WaitAsync(ct).ConfigureAwait(false);
         try
@@ -77,7 +78,10 @@ public sealed class ObsCaptureSession(ObsApi api, ManifestStore store)
             }
             else outputDirectory = Path.GetFullPath(diagnostics.RecordDirectory);
             var startingConnection = api.Client.ConnectionId;
-            await api.StartReplayBufferAsync(ct).ConfigureAwait(false);
+            if (startReplayBuffer is not null)
+                await startReplayBuffer(diagnostics.ProfileName, ct).ConfigureAwait(false);
+            else
+                await api.StartReplayBufferAsync(ct).ConfigureAwait(false);
             if (api.Client.ConnectionId != startingConnection)
                 throw new ObsTransportException("OBS reconnected during replay startup; verify output ownership before continuing.");
             owned = true;

@@ -65,6 +65,14 @@ public sealed class TestWorkspace : IDisposable
         if (!string.Equals(Path.GetFullPath(Root), expected, StringComparison.Ordinal) ||
             !Path.GetFileName(Root).StartsWith("CelesteRecHelper-tests-", StringComparison.Ordinal))
             throw new InvalidOperationException("Refusing to delete an unexpected test directory.");
-        Directory.Delete(Root, recursive: true);
+        for (var attempt = 0; ; attempt++)
+        {
+            try { Directory.Delete(Root, recursive: true); return; }
+            catch (IOException e) when (OperatingSystem.IsWindows() && attempt < 3 && (e.HResult & 0xffff) is 32 or 33)
+            {
+                // Retry only transient Windows sharing violations during test teardown.
+                Thread.Sleep(50);
+            }
+        }
     }
 }

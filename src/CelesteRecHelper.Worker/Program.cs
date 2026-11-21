@@ -1,6 +1,8 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using CelesteRecHelper.Core.Models;
 using CelesteRecHelper.Core.Obs;
 using CelesteRecHelper.Core.Persistence;
 using CelesteRecHelper.Worker.Media;
@@ -37,6 +39,7 @@ try
     var allowed = args[0] switch
     {
         "routes" => Array.Empty<string>(),
+        "watch-replay" => Array.Empty<string>(),
         "probe" => ["--ffprobe", "--output"],
         "merge-route" => ["--ffmpeg", "--ffprobe"],
         "cut-segments" => ["--ffmpeg", "--ffprobe", "--output"],
@@ -50,7 +53,37 @@ try
     string Option(string key, string fallback) => options.GetValueOrDefault(key, fallback);
     object result;
     var resultCode = 0;
-    if (args[0] == "routes" && positional.Count == 1)
+    if (args[0] == "watch-replay" && positional.Count == 0)
+    {
+        shutdown.CancelAfter(Timeout.InfiniteTimeSpan);
+        var request = JsonSerializer.Deserialize<ObsReplayGuardOptions>(await Console.In.ReadLineAsync(shutdown.Token)
+            ?? throw new InvalidDataException("Missing replay guard configuration."))
+            ?? throw new InvalidDataException("Missing replay guard configuration.");
+        Process? parent = null;
+        try { parent = Process.GetProcessById(request.ParentProcessId); }
+        catch (ArgumentException) { /* The original parent already exited. */ }
+        using (parent)
+        {
+            if (parent is not null && Math.Abs((parent.StartTime.ToUniversalTime() - request.ParentStartedAtUtc.UtcDateTime).TotalMilliseconds) > 1)
+                throw new InvalidOperationException("The replay guard parent PID was reused.");
+            var parentExited = parent?.WaitForExitAsync(shutdown.Token) ?? Task.CompletedTask;
+            // Console.In may implement ReadLineAsync synchronously; do not block OBS setup on the release pipe.
+            var released = Task.Run(() => WaitForReleaseAsync(Console.In, shutdown.Token));
+            await using var client = new ObsWebSocketClient(new Uri(request.Endpoint), request.Password);
+            await client.ConnectAsync(shutdown.Token);
+            var outcome = await new ObsReplayGuard(new ObsApi(client), new ManifestStore(request.DataDirectory))
+                .WatchAsync(request.Endpoint, request.ProfileName, parentExited, released, async () =>
+                {
+                    await Console.Out.WriteLineAsync("ready");
+                    await Console.Out.FlushAsync();
+                }, shutdown.Token);
+            // A crashed parent has closed its redirected output pipes. Cleanup must still exit normally.
+            try { await Console.Out.WriteLineAsync(JsonSerializer.Serialize(outcome)); }
+            catch (IOException) { }
+            return outcome.Warning is null ? 0 : 1;
+        }
+    }
+    else if (args[0] == "routes" && positional.Count == 1)
     {
         var store = new ManifestStore(positional[0]);
         result = store.EnumerateRouteIds().Select(store.Load).Select(r => new
@@ -150,6 +183,15 @@ catch (Exception e) when (e is IOException or InvalidDataException or Unauthoriz
     or OperationCanceledException or ObsRequestException or ObsAuthenticationException or System.ComponentModel.Win32Exception
     or System.Net.WebSockets.WebSocketException)
 {
-    Console.Error.WriteLine(e is OperationCanceledException ? "The operation was cancelled or timed out." : e.Message);
+    try { Console.Error.WriteLine(e is OperationCanceledException ? "The operation was cancelled or timed out." : e.Message); }
+    catch (IOException) when (args[0] == "watch-replay") { /* The owning game already exited. */ }
     return 1;
+}
+
+static async Task WaitForReleaseAsync(TextReader input, CancellationToken ct)
+{
+    while (await input.ReadLineAsync(ct) is { } line)
+        if (line == "release") return;
+    // A broken pipe can precede process termination; only the verified parent's exit authorizes cleanup.
+    await Task.Delay(Timeout.InfiniteTimeSpan, ct);
 }

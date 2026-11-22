@@ -106,6 +106,17 @@ public sealed class StartupRecovery(ManifestStore store)
                 changed = true;
             }
 
+            foreach (var handoff in route.Handoffs.Where(h => h.Status is not
+                (HandoffStatus.Captured or HandoffStatus.Discarded or HandoffStatus.Failed or HandoffStatus.Interrupted)))
+            {
+                handoff.Status = HandoffStatus.Interrupted;
+                handoff.FailureReason = "The game stopped during handoff; retained sources require recovery verification.";
+                if (handoff.SaveRequestId is { } saveId)
+                    handoff.ReplayMediaId ??= route.Media.FirstOrDefault(m => m.SaveRequestId == saveId &&
+                        m.Kind == MediaKind.ReplayBuffer)?.Id;
+                changed = true;
+            }
+
             foreach (var segment in route.Segments.Where(s => s.Status == SegmentStatus.Recorded))
             {
                 segment.Status = SegmentStatus.SaveFailed;

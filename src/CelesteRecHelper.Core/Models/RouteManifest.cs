@@ -50,6 +50,7 @@ public sealed record LogicalSegment
     public required long EndTimestamp { get; init; }
     public SegmentStatus Status { get; set; } = SegmentStatus.Recorded;
     public Guid? SaveRequestId { get; set; }
+    public Guid? HandoffId { get; set; }
     public string? FailureReason { get; set; }
     public SegmentSliceStatus SliceStatus { get; set; } = SegmentSliceStatus.Pending;
     public string? SliceFailureReason { get; set; }
@@ -116,4 +117,5 @@ public sealed record RouteManifest
     public List<LogicalSegment> Segments { get; init; } = [];
     public List<MediaAsset> Media { get; init; } = [];
     public List<ReplaySaveRequest> SaveRequests { get; init; } = [];
+    public List<LongSegmentHandoff> Handoffs { get; init; } = [];
 }

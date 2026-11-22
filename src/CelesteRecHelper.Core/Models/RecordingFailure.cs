@@ -6,4 +6,5 @@ public sealed record RecordingFailure(RecordingFailureKind Kind, RecordingFailur
     string Detail, int? ObsCode = null, string? ObsRequest = null, string? ObsComment = null);
 public sealed record ReplaySaveSnapshot(Guid RouteId, RouteStatus RouteStatus, int RecordedSegments, int SavedSegments,
     int FailedSegments, bool SaveInFlight, bool ReplayBufferOwned, RecordingFailure? Failure,
-    int CutSegments = 0, int PendingCuts = 0, int FailedCuts = 0);
+    int CutSegments = 0, int PendingCuts = 0, int FailedCuts = 0,
+    HandoffStatus? Handoff = null, int PendingLongSegments = 0);

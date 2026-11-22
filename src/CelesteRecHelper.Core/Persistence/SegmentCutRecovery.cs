@@ -31,7 +31,7 @@ public sealed class SegmentCutRecovery(ManifestStore store)
                     var machine = new SegmentStateMachine(route, session.Id);
                     foreach (var request in route.SaveRequests.Where(request => request.ObsSessionId == session.Id &&
                         request.Status == SaveRequestStatus.Saved && route.Segments.Any(segment =>
-                            segment.SaveRequestId == request.Id && segment.Status == SegmentStatus.Saved &&
+                            segment.HandoffId is null && segment.SaveRequestId == request.Id && segment.Status == SegmentStatus.Saved &&
                             segment.SliceStatus != SegmentSliceStatus.Succeeded)))
                     {
                         ct.ThrowIfCancellationRequested();

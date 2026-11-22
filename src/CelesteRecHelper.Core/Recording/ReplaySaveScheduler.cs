@@ -9,7 +9,7 @@ namespace CelesteRecHelper.Core.Recording;
 /// Owns a live state machine and an already-started replay buffer. Public calls enqueue work off the game thread.
 /// OBS saves run separately; all manifest changes and persistence run on one queue. Do not mutate the route externally.
 /// </summary>
-public sealed class ReplaySaveScheduler : IAsyncDisposable
+public sealed partial class ReplaySaveScheduler : IAsyncDisposable
 {
     private readonly SegmentStateMachine machine;
     private readonly ObsCaptureSession capture;
@@ -37,7 +37,8 @@ public sealed class ReplaySaveScheduler : IAsyncDisposable
 
     public ReplaySaveScheduler(SegmentStateMachine machine, ObsCaptureSession capture,
         Action<RouteManifest> persist, string endpoint, TimeSpan? saveTimeout = null,
-        Func<SegmentCutRequest, CancellationToken, Task<SegmentCutResult>>? cut = null)
+        Func<SegmentCutRequest, CancellationToken, Task<SegmentCutResult>>? cut = null,
+        ObsRecordingSession? recording = null, double? handoffSeconds = null)
     {
         ArgumentNullException.ThrowIfNull(machine);
         ArgumentNullException.ThrowIfNull(capture);
@@ -48,6 +49,11 @@ public sealed class ReplaySaveScheduler : IAsyncDisposable
         this.endpoint = endpoint;
         this.saveTimeout = saveTimeout ?? TimeSpan.FromSeconds(10);
         this.cut = cut;
+        this.recording = recording;
+        this.handoffSeconds = handoffSeconds;
+        if ((recording is null) != (handoffSeconds is null) ||
+            handoffSeconds is { } threshold && (!double.IsFinite(threshold) || threshold < 0))
+            throw new ArgumentException("Handoff requires both a recording session and a non-negative threshold.");
         if (this.saveTimeout <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(saveTimeout));
         if (!capture.OwnsReplayBuffer || machine.Route.Status != RouteStatus.Recording ||
             machine.Route.SaveRequests.Any(r => r.Status == SaveRequestStatus.Pending))
@@ -81,6 +87,7 @@ public sealed class ReplaySaveScheduler : IAsyncDisposable
                     outputFailure = error;
                     outputFailureStage = RecordingFailureStage.Buffer;
                     machine.Route.LastFailure = RecordingFailureClassifier.Classify(error, outputFailureStage);
+                    if (machine.ActiveHandoff is { } handoff) handoff.FailureReason = error.Message;
                     FailUnassignedSegments(error.Message);
                     Persist();
                 }
@@ -112,6 +119,7 @@ public sealed class ReplaySaveScheduler : IAsyncDisposable
                 {
                     if (outputFailure is not null) FailUnassignedSegments(outputFailure.Message);
                     Persist();
+                    if (machine.ActiveHandoff?.DiscardRequested == true) overlapCancellation?.Cancel();
                 }
                 return result;
             });
@@ -153,8 +161,9 @@ public sealed class ReplaySaveScheduler : IAsyncDisposable
         if (busy) return;
         if (storageFailure is null)
         {
+            if (PumpHandoff()) return;
             var queued = machine.Route.Segments.Where(s => s.ObsSessionId == session.Id &&
-                s.Status == SegmentStatus.Recorded && s.SaveRequestId is null).Select(s => s.Id).ToArray();
+                s.Status == SegmentStatus.Recorded && s.HandoffId is null && s.SaveRequestId is null).Select(s => s.Id).ToArray();
             if (outputFailure is null && queued.Length > 0)
             {
                 busy = true;
@@ -207,6 +216,7 @@ public sealed class ReplaySaveScheduler : IAsyncDisposable
                 {
                     outputFailure = failure;
                     machine.Route.LastFailure = RecordingFailureClassifier.Classify(failure, RecordingFailureStage.Save);
+                    if (machine.ActiveHandoff is { } handoff) handoff.FailureReason = failure.Message;
                     if (requestId is { } id) machine.OnSaveFailed(id, failure.Message);
                     FailUnassignedSegments(failure.Message);
                 }
@@ -323,7 +333,9 @@ public sealed class ReplaySaveScheduler : IAsyncDisposable
         var failedCuts = storageFailure is null ? route.Segments.Count(s => s.Status == SegmentStatus.Saved &&
             s.SliceStatus == SegmentSliceStatus.Failed) : snapshot.FailedCuts;
         Volatile.Write(ref snapshot, new ReplaySaveSnapshot(route.RouteId, route.Status, recorded, saved, failed,
-            busy, capture.OwnsReplayBuffer, failure, cutSegments, pendingCuts, failedCuts));
+            busy, capture.OwnsReplayBuffer, failure, cutSegments, pendingCuts, failedCuts,
+            machine.ActiveHandoff?.Status, route.Segments.Count(s => s.HandoffId is not null &&
+                s.Status == SegmentStatus.Saved && s.SliceStatus != SegmentSliceStatus.Succeeded)));
     }
 
     private void FailUnassignedSegments(string reason)
@@ -402,6 +414,7 @@ public sealed class ReplaySaveScheduler : IAsyncDisposable
         {
             work.Writer.TryComplete();
             await runner.ConfigureAwait(false);
+            overlapCancellation?.Dispose();
         }
         if (failure is not null) throw new IOException("Replay save scheduler stopped with an error; check retained files and OBS output state.", failure);
     }

@@ -9,7 +9,7 @@ using CelesteRecHelper.Core.Recording;
 
 namespace CelesteRecHelper.Core.Tests;
 
-public sealed class ReplaySaveSchedulerTests : IDisposable
+public sealed partial class ReplaySaveSchedulerTests : IDisposable
 {
     private readonly TestWorkspace workspace = new();
     public void Dispose() => workspace.Dispose();
@@ -382,7 +382,7 @@ public sealed class ReplaySaveSchedulerTests : IDisposable
     }
 
     private async Task<Rig> StartAsync(Action<RouteManifest>? persist = null, TimeSpan? timeout = null,
-        Func<SegmentCutRequest, CancellationToken, Task<SegmentCutResult>>? cut = null)
+        Func<SegmentCutRequest, CancellationToken, Task<SegmentCutResult>>? cut = null, double? handoffSeconds = null)
     {
         var output = new Outputs(workspace);
         var server = await ObsTestServer.StartAsync(output.RunAsync);
@@ -398,7 +398,8 @@ public sealed class ReplaySaveSchedulerTests : IDisposable
         var route = new RouteManifest { SaveSlot = 0, MapSid = "test/map", MapName = "测试地图", ObsSessions = [session] };
         output.RouteId = route.RouteId;
         var scheduler = new ReplaySaveScheduler(new SegmentStateMachine(route, session.Id), capture,
-            persist ?? workspace.Store.Save, server.Endpoint.AbsoluteUri, timeout, cut);
+            persist ?? workspace.Store.Save, server.Endpoint.AbsoluteUri, timeout, cut,
+            handoffSeconds is null ? null : new ObsRecordingSession(new ObsApi(client), workspace.VideoDirectory), handoffSeconds);
         return new Rig(scheduler, route, output, capture, client, server);
     }
 
@@ -408,7 +409,7 @@ public sealed class ReplaySaveSchedulerTests : IDisposable
         public async ValueTask DisposeAsync()
         {
             // Release a test-controlled event if an assertion failed while a save was held.
-            for (var i = 0; i < 10; i++) Output.ReleaseSave();
+            for (var i = 0; i < 10; i++) { Output.ReleaseSave(); Output.ReleaseRecordStart(); }
             try { await Scheduler.DisposeAsync(); }
             catch (IOException) when (Scheduler.Failure is not null) { }
             finally
@@ -425,6 +426,19 @@ public sealed class ReplaySaveSchedulerTests : IDisposable
         private readonly Channel<RouteManifest> saves = Channel.CreateUnbounded<RouteManifest>();
         private readonly Channel<bool> releases = Channel.CreateUnbounded<bool>();
         private int number;
+        private readonly Channel<RouteManifest> recordStarts = Channel.CreateUnbounded<RouteManifest>();
+        private readonly Channel<RouteManifest> recordStops = Channel.CreateUnbounded<RouteManifest>();
+        private readonly Channel<bool> recordStartReleases = Channel.CreateUnbounded<bool>();
+        public bool HoldRecordStart { get; set; }
+        public bool RejectRecordStart { get; set; }
+        public bool RejectRecordStop { get; set; }
+        public bool RecordingActive { get; private set; }
+        public string? RecordingPath { get; private set; }
+        public async Task<RouteManifest> NextRecordStartAsync() =>
+            await recordStarts.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        public async Task<RouteManifest> NextRecordStopAsync() =>
+            await recordStops.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        public void ReleaseRecordStart() => recordStartReleases.Writer.TryWrite(true);
         public Guid RouteId { get; set; }
         public bool EmitSaveEvents { get; set; } = true;
         public bool RejectSave { get; set; }
@@ -447,7 +461,7 @@ public sealed class ReplaySaveSchedulerTests : IDisposable
                 {
                     case "GetVersion": result = new { obsVersion = "32.2.2", obsWebSocketVersion = "5.7.4" }; break;
                     case "GetProfileList": result = new { currentProfileName = "Test" }; break;
-                    case "GetRecordStatus": result = new { outputActive = false }; break;
+                    case "GetRecordStatus": result = new { outputActive = RecordingActive }; break;
                     case "GetReplayBufferStatus": result = new { outputActive = ReplayActive }; break;
                     case "GetRecordDirectory": result = new { recordDirectory = workspace.VideoDirectory }; break;
                     case "GetOutputList": result = new { outputs = Array.Empty<object>() }; break;
@@ -459,6 +473,31 @@ public sealed class ReplaySaveSchedulerTests : IDisposable
                             "RecEncoder" => "x264", "RecQuality" => "Stream", _ => ""
                         };
                         result = new { parameterValue = value, defaultParameterValue = (string?)null };
+                        break;
+                    case "StartRecord":
+                        recordStarts.Writer.TryWrite(workspace.Store.Load(RouteId));
+                        if (RejectRecordStart)
+                        {
+                            await ObsTestServer.Reply(socket, request, null, ct, success: false, errorCode: 701);
+                            continue;
+                        }
+                        if (HoldRecordStart) await recordStartReleases.Reader.ReadAsync(ct);
+                        RecordingActive = true;
+                        await ObsTestServer.Event(socket, "RecordStateChanged", new { outputState = "OBS_WEBSOCKET_OUTPUT_STARTED" }, ct);
+                        break;
+                    case "StopRecord":
+                        recordStops.Writer.TryWrite(workspace.Store.Load(RouteId));
+                        if (RejectRecordStop)
+                        {
+                            await ObsTestServer.Reply(socket, request, null, ct, success: false, errorCode: 701);
+                            continue;
+                        }
+                        RecordingActive = false;
+                        RecordingPath = Path.Combine(workspace.VideoDirectory, $"record-{Guid.NewGuid():N}.mkv");
+                        await File.WriteAllBytesAsync(RecordingPath, [1, 2, 3], ct);
+                        result = new { outputPath = RecordingPath };
+                        await ObsTestServer.Event(socket, "RecordStateChanged",
+                            new { outputState = "OBS_WEBSOCKET_OUTPUT_STOPPED", outputPath = RecordingPath }, ct);
                         break;
                     case "StartReplayBuffer": ReplayActive = true; break;
                     case "StopReplayBuffer":

@@ -46,6 +46,8 @@ public sealed class ManifestStore
         var route = Load(routeId);
         if (route.Status is not (RouteStatus.Ended or RouteStatus.Completed) || route.CurrentLife is not null ||
             route.Segments.Count != 0 || route.SaveRequests.Count != 0 || route.Media.Count != 0 ||
+            route.Handoffs.Any(h => h.Status is not (HandoffStatus.Captured or HandoffStatus.Discarded or HandoffStatus.Failed) ||
+                h.Status == HandoffStatus.Failed && h.StopAttempted && h.Recording is null) ||
             route.ObsSessions.Count == 0 || route.ObsSessions.Any(session =>
                 session.ReplayBufferWasActive || session.RecordingWasActive || session.EndedAtUtc is null))
             return false;
@@ -138,9 +140,9 @@ public sealed class ManifestStore
             throw new InvalidDataException($"Unsupported manifest schema: {route.SchemaVersion}.");
         if (route.RouteId == Guid.Empty || string.IsNullOrWhiteSpace(route.MapSid))
             throw new InvalidDataException("A route must have a non-empty ID and map SID.");
-        if (route.ObsSessions is null || route.Segments is null || route.Media is null || route.SaveRequests is null)
+        if (route.ObsSessions is null || route.Segments is null || route.Media is null || route.SaveRequests is null || route.Handoffs is null)
             throw new InvalidDataException("Manifest collections cannot be null.");
-        if (route.ObsSessions.Any(s => s is null || s.Clock is null || s.Clock.Frequency <= 0) ||
+        if (route.Handoffs.Any(h => h is null) || route.ObsSessions.Any(s => s is null || s.Clock is null || s.Clock.Frequency <= 0) ||
             route.Segments.Any(s => s is null || s.Media is null || s.EndTimestamp < s.StartTimestamp) ||
             route.Media.Any(m => m is null || !Path.IsPathFullyQualified(m.FilePath)) ||
             route.SaveRequests.Any(r => r is null || r.ExistingFiles is null ||
@@ -157,11 +159,22 @@ public sealed class ManifestStore
             sessionIds.Contains(Guid.Empty) || mediaById.ContainsKey(Guid.Empty) || requestIds.Contains(Guid.Empty))
             throw new InvalidDataException("Manifest identifiers must be non-empty and unique.");
 
+        var handoffIds = route.Handoffs.Select(h => h.Id).ToHashSet();
+        if (handoffIds.Count != route.Handoffs.Count || handoffIds.Contains(Guid.Empty) ||
+            route.Handoffs.Any(h => !sessionIds.Contains(h.ObsSessionId) || h.LifeId == Guid.Empty ||
+                h.StartTimestamp < 0 || h.RequestedAtTimestamp < h.StartTimestamp || h.ExistingRecordingFiles is null ||
+                h.EndTimestamp is { } end && end < h.StartTimestamp ||
+                h.SaveRequestId is { } save && !requestIds.Contains(save) ||
+                h.ReplayMediaId is { } replay && !mediaById.ContainsKey(replay) ||
+                h.RecordingMediaId is { } recording && !mediaById.ContainsKey(recording) ||
+                h.SegmentId is { } segment && !route.Segments.Any(s => s.Id == segment && s.HandoffId == h.Id)))
+            throw new InvalidDataException("A handoff contains invalid timing or foreign references.");
+
         if (route.Media.Any(m => !sessionIds.Contains(m.ObsSessionId) ||
                 (m.SaveRequestId is { } requestId && !requestIds.Contains(requestId))) ||
             route.SaveRequests.Any(r => !sessionIds.Contains(r.ObsSessionId)) ||
             route.Segments.Any(s => s.Id == Guid.Empty || s.LifeId == Guid.Empty ||
-                !sessionIds.Contains(s.ObsSessionId) ||
+                !sessionIds.Contains(s.ObsSessionId) || (s.HandoffId is { } handoff && !handoffIds.Contains(handoff)) ||
                 (s.SaveRequestId is { } requestId && !requestIds.Contains(requestId)) ||
                 !ValidReferences(s.Media, s.ObsSessionId)) ||
             (route.CurrentLife is { } life && (life.Id == Guid.Empty || !sessionIds.Contains(life.ObsSessionId) ||

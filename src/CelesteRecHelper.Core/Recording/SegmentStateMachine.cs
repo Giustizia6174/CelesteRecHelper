@@ -11,7 +11,7 @@ public sealed record EndSegmentResult(EndSegmentStatus Status, ReplaySaveCommand
 /// Mutates one live route on the owning thread; it performs no OBS, file or game calls.
 /// The caller persists each change before dispatching commands. Save callbacks use their own request clock.
 /// </summary>
-public sealed class SegmentStateMachine
+public sealed partial class SegmentStateMachine
 {
     private readonly RouteManifest route;
     private readonly ObsSession session;
@@ -53,6 +53,7 @@ public sealed class SegmentStateMachine
     {
         AdvanceGameplayTime(timestamp);
         if (route.Status != RouteStatus.Recording || route.CurrentLife is null) return false;
+        DiscardActiveHandoff(timestamp);
         route.CurrentLife = null;
         return true;
     }
@@ -74,6 +75,7 @@ public sealed class SegmentStateMachine
         AdvanceGameplayTime(timestamp);
         if (route.Status != RouteStatus.Recording) return false;
         route.Status = RouteStatus.Ended;
+        DiscardActiveHandoff(timestamp);
         route.CurrentLife = null;
         // The scheduler must drain pending saves before stopping OBS, including after this method returns.
         return true;
@@ -84,19 +86,13 @@ public sealed class SegmentStateMachine
     {
         ArgumentNullException.ThrowIfNull(request);
         ArgumentNullException.ThrowIfNull(segmentIds);
-        if (request.Id == Guid.Empty || request.ObsSessionId != session.Id || request.Status != SaveRequestStatus.Pending ||
-            request.RequestedAtTimestamp < 0 || request.DeadlineUtc < request.RequestedAtUtc || request.ExistingFiles is null ||
-            !Path.IsPathFullyQualified(request.ExpectedDirectory) ||
-            !PathComparer.Equals(Path.GetFullPath(request.ExpectedDirectory), Path.GetFullPath(session.OutputDirectory)))
-            throw new ArgumentException("The replay request does not describe this session's output.", nameof(request));
-        if (route.SaveRequests.Any(r => r.Id == request.Id || r.Status == SaveRequestStatus.Pending))
-            throw new InvalidOperationException("A replay save is already pending, or the request ID was reused.");
+        ValidateSaveRequest(request);
         if (segmentIds.Count == 0 || segmentIds.Distinct().Count() != segmentIds.Count)
             throw new ArgumentException("Select at least one distinct segment.", nameof(segmentIds));
         var segments = segmentIds.Select(id => route.Segments.SingleOrDefault(s => s.Id == id)
             ?? throw new ArgumentException("A selected segment does not belong to this route.", nameof(segmentIds))).ToArray();
         if (segments.Any(s => s.ObsSessionId != session.Id || s.Status != SegmentStatus.Recorded ||
-            s.SaveRequestId is not null || s.EndTimestamp > request.RequestedAtTimestamp))
+            s.SaveRequestId is not null || s.HandoffId is not null || s.EndTimestamp > request.RequestedAtTimestamp))
             throw new InvalidOperationException("Only unassigned recorded segments ending before the save request can be bound.");
         route.SaveRequests.Add(request);
         foreach (var segment in segments) segment.SaveRequestId = request.Id;
@@ -166,7 +162,7 @@ public sealed class SegmentStateMachine
             PathComparer.Equals(Path.GetFullPath(media.FilePath), Path.GetFullPath(request.OutputPath)))
             ?? throw new InvalidOperationException("The saved replay source is missing from the manifest.");
         var segments = route.Segments.Where(segment => segment.SaveRequestId == request.Id &&
-                segment.Status == SegmentStatus.Saved && segment.SliceStatus != SegmentSliceStatus.Succeeded)
+                segment.Status == SegmentStatus.Saved && segment.HandoffId is null && segment.SliceStatus != SegmentSliceStatus.Succeeded)
             .Select(segment => new SegmentCutItem
             {
                 SegmentId = segment.Id,
@@ -297,6 +293,13 @@ public sealed class SegmentStateMachine
         {
             LifeId = life.Id, ObsSessionId = session.Id, StartTimestamp = life.PendingStartTimestamp, EndTimestamp = timestamp
         };
+        if (ActiveHandoff is { SegmentId: null } handoff && handoff.LifeId == life.Id &&
+            handoff.StartTimestamp == segment.StartTimestamp)
+        {
+            handoff.SegmentId = segment.Id;
+            handoff.EndTimestamp = timestamp;
+            segment.HandoffId = handoff.Id;
+        }
         route.Segments.Add(segment);
         life.PendingStartTimestamp = timestamp;
         return new(EndSegmentStatus.Recorded, new ReplaySaveCommand(segment.Id, session.Id));

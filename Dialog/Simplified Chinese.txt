@@ -94,3 +94,5 @@ rechelper_merge_phase_validating= 正在校验成片
 rechelper_merge_done= 已完成：
 rechelper_merge_failed= 合并未完成，可重试：
 rechelper_merge_interrupted= 上次处理已中断。
+rechelper_recording_handoff= 正在用普通录制保留长片段。
+rechelper_recording_long_pending= 长片段素材已保存，等待精剪。

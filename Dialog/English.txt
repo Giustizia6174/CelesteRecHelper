@@ -94,3 +94,5 @@ rechelper_merge_phase_validating= Validating output
 rechelper_merge_done= Completed:
 rechelper_merge_failed= Merge unfinished; retry:
 rechelper_merge_interrupted= Previous processing was interrupted.
+rechelper_recording_handoff= Preserving a long segment with ordinary recording.
+rechelper_recording_long_pending= Long-segment sources saved; precise cutting is pending.

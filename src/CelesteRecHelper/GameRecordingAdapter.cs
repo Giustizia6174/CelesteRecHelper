@@ -95,6 +95,7 @@ internal sealed class GameRecordingAdapter : IAsyncDisposable
                 if (CelesteRecHelperModule.Settings.Undo.Pressed) run.Notice("rechelper_recording_undo_pending");
             }
         }
+        if (current is { Ready: true } activeRun) activeRun.Tick(now);
         if (current is { } completing && completing.Gate.TryFinishCompletion(now))
             CloseCurrent(true, now);
         displayed?.ReportStatus();
@@ -213,6 +214,7 @@ internal sealed class GameRecordingAdapter : IAsyncDisposable
         private int reportedSavedSegments;
         private int reportedCutSegments;
         private int reportedFailedCuts;
+        private long lastHandoffTick;
         public Session GameSession { get; private set; }
         public RouteIdentity Identity { get; }
         public GameplayEventGate Gate { get; }
@@ -290,7 +292,9 @@ internal sealed class GameRecordingAdapter : IAsyncDisposable
                         return;
                     }
                     var started = new ReplaySaveScheduler(new SegmentStateMachine(route, session.Id), capture, store.Save, this.endpoint,
-                        cut: mediaWorker.CutSegmentsAsync);
+                        cut: mediaWorker.CutSegmentsAsync,
+                        recording: new ObsRecordingSession(api, session.OutputDirectory),
+                        handoffSeconds: diagnostics.Capacity.HandoffSeconds);
                     Volatile.Write(ref scheduler, started);
                     Notice("rechelper_recording_started");
                     Logger.Log(LogLevel.Info, "CelesteRecHelper",
@@ -358,6 +362,13 @@ internal sealed class GameRecordingAdapter : IAsyncDisposable
                 Observe(active.SuspendAsync(new ObsReplayStoppedException("The owned replay buffer stopped during gameplay.")));
         }
 
+        public void Tick(long timestamp)
+        {
+            if (Volatile.Read(ref scheduler) is not { } active || active.Snapshot.Failure is not null ||
+                timestamp - lastHandoffTick < Stopwatch.Frequency / 10) return;
+            lastHandoffTick = timestamp;
+            Observe(active.TickAsync(timestamp));
+        }
         public void Stable(long timestamp)
         {
             Logger.Log(LogLevel.Info, "CelesteRecHelper", $"Route {routeId:N}: stable start at {timestamp}.");
@@ -442,6 +453,8 @@ internal sealed class GameRecordingAdapter : IAsyncDisposable
                 status is null ? "rechelper_recording_connecting" : "rechelper_recording_active");
             var message = Stopwatch.GetTimestamp() < Volatile.Read(ref noticeUntil) ? Dialog.Clean(Volatile.Read(ref notice)) : "";
             if (status?.FailedCuts > 0) message = Dialog.Clean("rechelper_recording_cut_failed");
+            else if (status?.PendingLongSegments > 0) message = Dialog.Clean("rechelper_recording_long_pending");
+            else if (status?.Handoff is not null) message = Dialog.Clean("rechelper_recording_handoff");
             else if (status?.PendingCuts > 0 && string.IsNullOrEmpty(message)) message = Dialog.Clean("rechelper_recording_cut_pending");
             return new RecordingHudView(title, Counts(status), message, status?.FailedCuts > 0);
         }

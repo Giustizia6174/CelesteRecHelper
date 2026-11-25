@@ -7,4 +7,4 @@ public sealed record RecordingFailure(RecordingFailureKind Kind, RecordingFailur
 public sealed record ReplaySaveSnapshot(Guid RouteId, RouteStatus RouteStatus, int RecordedSegments, int SavedSegments,
     int FailedSegments, bool SaveInFlight, bool ReplayBufferOwned, RecordingFailure? Failure,
     int CutSegments = 0, int PendingCuts = 0, int FailedCuts = 0,
-    HandoffStatus? Handoff = null, int PendingLongSegments = 0);
+    HandoffStatus? Handoff = null, int PendingLongSegments = 0, double? HandoffThresholdSeconds = null);

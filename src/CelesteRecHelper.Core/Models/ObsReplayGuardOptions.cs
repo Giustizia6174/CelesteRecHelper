@@ -7,6 +7,7 @@ public sealed record ObsReplayGuardOptions
     public required string Password { get; init; }
     public required string ProfileName { get; init; }
     public required string DataDirectory { get; init; }
+    public string? OutputDirectory { get; init; }
     public required int ParentProcessId { get; init; }
     public required DateTimeOffset ParentStartedAtUtc { get; init; }
 }

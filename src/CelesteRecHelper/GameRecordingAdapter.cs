@@ -168,7 +168,13 @@ internal sealed class GameRecordingAdapter : IAsyncDisposable
 
     private void AttachHud()
     {
-        if (displayed is null || Engine.Scene is null) return;
+        if (!CelesteRecHelperModule.Settings.ShowRecordingHud || displayed is null || Engine.Scene is null)
+        {
+            hud?.RemoveSelf();
+            hud = null;
+            hudScene = null;
+            return;
+        }
         if (hudScene == Engine.Scene && hud is { WasRemoved: false }) return;
         hud?.RemoveSelf();
         hudScene = Engine.Scene;
@@ -215,6 +221,7 @@ internal sealed class GameRecordingAdapter : IAsyncDisposable
         private int reportedCutSegments;
         private int reportedFailedCuts;
         private long lastHandoffTick;
+        private double? reportedHandoffThreshold;
         public Session GameSession { get; private set; }
         public RouteIdentity Identity { get; }
         public GameplayEventGate Gate { get; }
@@ -293,8 +300,13 @@ internal sealed class GameRecordingAdapter : IAsyncDisposable
                     }
                     var started = new ReplaySaveScheduler(new SegmentStateMachine(route, session.Id), capture, store.Save, this.endpoint,
                         cut: mediaWorker.CutSegmentsAsync,
-                        recording: new ObsRecordingSession(api, session.OutputDirectory),
-                        handoffSeconds: diagnostics.Capacity.HandoffSeconds);
+                        recording: new GuardedRecordingSession(mediaWorker.Executable, store.RootDirectory, this.endpoint,
+                            password, diagnostics.ProfileName, session.OutputDirectory, error =>
+                            {
+                                SetFailure(RecordingFailureClassifier.Classify(error, RecordingFailureStage.Stop));
+                                if (!closed && Volatile.Read(ref scheduler) is { } active) Observe(active.SuspendAsync(error));
+                            }),
+                        handoffSeconds: diagnostics.Capacity.HandoffSeconds, replayConfiguration: diagnostics.Configuration);
                     Volatile.Write(ref scheduler, started);
                     Notice("rechelper_recording_started");
                     Logger.Log(LogLevel.Info, "CelesteRecHelper",
@@ -423,6 +435,11 @@ internal sealed class GameRecordingAdapter : IAsyncDisposable
                 Logger.Log(status.FailedCuts > 0 ? LogLevel.Warn : LogLevel.Info, "CelesteRecHelper",
                     $"Route {routeId:N}: cuts {status.CutSegments} ready, {status.PendingCuts} pending, {status.FailedCuts} failed. " +
                     "Failed cuts retain their original replay; details are in the manifest and jobs directory.");
+            }
+            if (status?.HandoffThresholdSeconds is { } threshold && reportedHandoffThreshold != threshold)
+            {
+                reportedHandoffThreshold = threshold;
+                Logger.Log(LogLevel.Info, "CelesteRecHelper", $"Route {routeId:N}: long-segment handoff threshold {threshold:0.0}s.");
             }
             var failure = status?.Failure;
             if (failure is null || failure == reportedFailure) return;

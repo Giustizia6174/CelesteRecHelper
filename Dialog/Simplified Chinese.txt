@@ -1,4 +1,6 @@
 modoptions_celesterechelper_title= Celeste 录制助手
+modoptions_celesterechelper_showhud= 显示录制助手 HUD
+modoptions_celesterechelper_showhud_help= 开发测试时显示状态与故障文字，默认关闭。
 modoptions_celesterechelper_enabled= 启用录制助手
 modoptions_celesterechelper_endsegment= 确认片段结束点
 modoptions_celesterechelper_undo= 撤销最近结束点

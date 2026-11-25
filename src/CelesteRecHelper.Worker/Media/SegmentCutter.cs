@@ -4,8 +4,8 @@ using CelesteRecHelper.Core.Models;
 
 namespace CelesteRecHelper.Worker.Media;
 
-/// <summary>Creates reviewable, stream-copied clips from one OBS replay file.</summary>
-public sealed class SegmentCutter(string ffmpeg, string ffprobe)
+/// <summary>Creates stream-copied clips from OBS replays and verified replay/recording handoffs.</summary>
+public sealed partial class SegmentCutter(string ffmpeg, string ffprobe)
 {
     private const double EndPaddingSeconds = 0.5;
 
@@ -36,8 +36,9 @@ public sealed class SegmentCutter(string ffmpeg, string ffprobe)
         var ownership = await LockSourceAsync(lockPath, ct).ConfigureAwait(false);
         try
         {
+            if (request.Recording is not null) return await CutHandoffAsync(request, outputDirectory, ct).ConfigureAwait(false);
             var source = await new MediaProbe(ffprobe).ProbeForStreamCopyAsync(sourcePath, ct).ConfigureAwait(false);
-            var keyframes = await KeyframesAsync(sourcePath, source, ct).ConfigureAwait(false);
+            var keyframes = await KeyframesAsync(sourcePath, ct).ConfigureAwait(false);
             var extension = Path.GetExtension(sourcePath);
             if (string.IsNullOrWhiteSpace(extension)) extension = ".mkv";
 
@@ -45,7 +46,7 @@ public sealed class SegmentCutter(string ffmpeg, string ffprobe)
             {
                 RouteId = request.RouteId, SaveRequestId = request.SaveRequestId,
                 SourceMediaId = request.SourceMediaId, ObsSessionId = request.ObsSessionId,
-                SourcePath = sourcePath
+                SourcePath = sourcePath, SourceProbe = source
             };
             foreach (var item in request.Segments.OrderBy(item => item.Sequence))
             {
@@ -53,14 +54,14 @@ public sealed class SegmentCutter(string ffmpeg, string ffprobe)
                 try
                 {
                     var bounds = SourceBounds(request, item, source.DurationSeconds);
-                    var keyframe = keyframes.LastOrDefault(frame => frame.Time <= bounds.Start + 0.000001);
+                    var keyframe = keyframes.LastOrDefault(frame => frame.PresentationSeconds <= bounds.Start + 0.000001);
                     if (keyframe is null)
                         throw new InvalidDataException("No preceding video keyframe covers the logical start.");
                     var outputPath = Path.Combine(outputDirectory,
                         FormattableString.Invariant($"{item.Sequence:000}_{(bounds.End - bounds.Start):0.0}s{extension}"));
                     var probe = await EnsureClipAsync(sourcePath, outputPath, bounds, keyframe, source, ct).ConfigureAwait(false);
-                    var start = probe.FirstVideoFrameSeconds + bounds.Start - keyframe.Time;
-                    var end = probe.FirstVideoFrameSeconds + bounds.End - keyframe.Time;
+                    var start = probe.FirstVideoFrameSeconds + bounds.Start - keyframe.PresentationSeconds;
+                    var end = probe.FirstVideoFrameSeconds + bounds.End - keyframe.PresentationSeconds;
                     if (start < -0.001 || end > probe.DurationSeconds + 0.1)
                         throw new InvalidDataException("The clip does not cover the exact logical interval.");
                     result.Segments.Add(new SegmentCutItemResult
@@ -112,7 +113,7 @@ public sealed class SegmentCutter(string ffmpeg, string ffprobe)
             try
             {
                 var existing = await new MediaProbe(ffprobe).ProbeForStreamCopyAsync(outputPath, ct).ConfigureAwait(false);
-                ValidateClip(existing, source, bounds.End - keyframe.Time);
+                ValidateClip(existing, source, bounds.End - keyframe.PresentationSeconds);
                 await ValidateFirstKeyframeAsync(outputPath, keyframe, ct).ConfigureAwait(false);
                 return existing;
             }
@@ -124,9 +125,13 @@ public sealed class SegmentCutter(string ffmpeg, string ffprobe)
 
         // Output seeking at zero removes packets before the selected decode boundary.
         // Seeking by PTS alone can retain an entire previous GOP when B frames are present.
-        var seekStart = Math.Max(0, keyframe.DecodeTime - 0.001);
+        var origin = source.RawMetadata.GetProperty("format").TryGetProperty("start_time", out var value) &&
+            double.TryParse(value.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed) &&
+            double.IsFinite(parsed) ? parsed : 0;
+        // Input -ss is relative to the container start. The requested end stays on the raw source timeline.
+        var seekStart = Math.Max(0, keyframe.DecodeSeconds - origin - 0.001);
         var requestedEnd = Math.Min(source.DurationSeconds, bounds.End + EndPaddingSeconds);
-        var duration = requestedEnd - seekStart;
+        var duration = requestedEnd - (origin + seekStart);
         if (duration <= 0) throw new InvalidDataException("The requested clip is outside the replay file.");
         Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!);
         // Publish only validated outputs; an interrupted ffmpeg leaves no reusable final file.
@@ -137,7 +142,7 @@ public sealed class SegmentCutter(string ffmpeg, string ffprobe)
             arguments.AddRange(["-t", Number(duration), "-map", "0", "-c", "copy", "-avoid_negative_ts", "make_zero", "-y", temporaryPath]);
             await RunFfmpegAsync(arguments, ct).ConfigureAwait(false);
             var probe = await new MediaProbe(ffprobe).ProbeForStreamCopyAsync(temporaryPath, ct).ConfigureAwait(false);
-            ValidateClip(probe, source, bounds.End - keyframe.Time);
+            ValidateClip(probe, source, bounds.End - keyframe.PresentationSeconds);
             await ValidateFirstKeyframeAsync(temporaryPath, keyframe, ct).ConfigureAwait(false);
             File.Move(temporaryPath, outputPath, overwrite: true);
             return probe with { FilePath = outputPath };
@@ -145,20 +150,19 @@ public sealed class SegmentCutter(string ffmpeg, string ffprobe)
         finally { TryDelete(temporaryPath); }
     }
 
-    private sealed record Keyframe(double Time, double DecodeTime, string Hash);
+    // PTS and DTS are both raw source timestamps; convert to an input seek offset only at the ffmpeg boundary.
+    private sealed record Keyframe(double PresentationSeconds, double DecodeSeconds, string Hash);
 
     private async Task ValidateFirstKeyframeAsync(string path, Keyframe expected, CancellationToken ct)
     {
-        var first = (await KeyframesAsync(path, null, ct, firstOnly: true).ConfigureAwait(false)).FirstOrDefault();
+        var first = (await KeyframesAsync(path, ct, firstOnly: true).ConfigureAwait(false)).FirstOrDefault();
         if (first is null || first.Hash != expected.Hash)
             throw new InvalidDataException("The clip does not begin at the selected source keyframe.");
     }
 
-    private async Task<List<Keyframe>> KeyframesAsync(string sourcePath, MediaProbeResult? source,
+    private async Task<List<Keyframe>> KeyframesAsync(string sourcePath,
         CancellationToken ct, bool firstOnly = false)
     {
-        var origin = source is not null && source.RawMetadata.GetProperty("format").TryGetProperty("start_time", out var value) &&
-            double.TryParse(value.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed) ? parsed : 0;
         var arguments = new List<string> { "-v", "error", "-select_streams", "v:0", "-show_packets",
             "-show_entries", "packet=pts_time,dts_time,flags,data_hash", "-show_data_hash", "sha256", "-of", "compact=p=0:nk=0" };
         if (firstOnly) arguments.AddRange(["-read_intervals", "%+#1"]);
@@ -181,7 +185,7 @@ public sealed class SegmentCutter(string ffmpeg, string ffprobe)
                 {
                     var decode = dts is not null && double.TryParse(dts[9..], NumberStyles.Float,
                         CultureInfo.InvariantCulture, out var parsedDecode) && double.IsFinite(parsedDecode) ? parsedDecode : time;
-                    keyframes.Add(new Keyframe(time - origin, decode - origin, hash[10..]));
+                    keyframes.Add(new Keyframe(time, decode, hash[10..]));
                 }
             }
             await process.WaitForExitAsync(ct).ConfigureAwait(false);
@@ -189,7 +193,7 @@ public sealed class SegmentCutter(string ffmpeg, string ffprobe)
             if (process.ExitCode != 0) throw new InvalidDataException($"ffprobe keyframe scan failed: {message.Trim()}");
         }
         finally { if (!process.HasExited) process.Kill(entireProcessTree: true); }
-        return keyframes.OrderBy(frame => frame.Time).ToList();
+        return keyframes.OrderBy(frame => frame.PresentationSeconds).ToList();
     }
 
     private static void ValidateClip(MediaProbeResult clip, MediaProbeResult source, double requiredDuration)
@@ -262,7 +266,12 @@ public sealed class SegmentCutter(string ffmpeg, string ffprobe)
             string.IsNullOrWhiteSpace(request.OutputDirectory) || !Path.IsPathFullyQualified(request.OutputDirectory) ||
             request.Segments.Count == 0 || request.Segments.Select(item => item.SegmentId).Distinct().Count() != request.Segments.Count ||
             request.Segments.Select(item => item.Sequence).Distinct().Count() != request.Segments.Count || request.Segments.Any(item => item.SegmentId == Guid.Empty ||
-                item.Sequence <= 0 || item.StartTimestamp < 0 || item.EndTimestamp > request.SaveRequestedAtTimestamp || item.EndTimestamp <= item.StartTimestamp))
+                item.Sequence <= 0 || item.StartTimestamp < 0 ||
+                (request.Recording is null && item.EndTimestamp > request.SaveRequestedAtTimestamp) || item.EndTimestamp <= item.StartTimestamp) ||
+            request.Recording is { } recording && (recording.MediaId == Guid.Empty || recording.MediaId == request.SourceMediaId ||
+                !Path.IsPathFullyQualified(recording.FilePath) || recording.StartedAtTimestamp < 0 ||
+                Path.GetFullPath(recording.FilePath).Equals(Path.GetFullPath(request.SourcePath),
+                    OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)))
             throw new ArgumentException("The segment cut request is incomplete or invalid.", nameof(request));
     }
 

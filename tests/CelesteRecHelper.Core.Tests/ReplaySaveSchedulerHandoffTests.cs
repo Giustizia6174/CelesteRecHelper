@@ -1,12 +1,53 @@
 using System.Diagnostics;
+using System.Threading.Channels;
 using CelesteRecHelper.Core.Models;
 using CelesteRecHelper.Core.Persistence;
+using CelesteRecHelper.Core.Obs;
 using CelesteRecHelper.Core.Recording;
 
 namespace CelesteRecHelper.Core.Tests;
 
 public sealed partial class ReplaySaveSchedulerTests
 {
+    [Fact]
+    public async Task SavedMediaUpdatesTheThresholdWithSafetyMarginsAndKeepsTheHighestObservedBitrate()
+    {
+        var configuration = new ReplayConfiguration("Advanced", true, 300, 512, "test", true, true, true);
+        var bitrates = new Queue<double>([15_800_000, 10_000_000, 30_000_000]);
+        var published = Channel.CreateUnbounded<int>();
+        var lastCount = 0;
+        await using var rig = await StartAsync(handoffSeconds: 30, replayConfiguration: configuration, persist: route =>
+        {
+            workspace.Store.Save(route);
+            var count = route.Segments.Count(s => s.SliceStatus == SegmentSliceStatus.Succeeded);
+            if (count > lastCount) { lastCount = count; published.Writer.TryWrite(count); }
+        }, cut: (input, _) =>
+        {
+            var bitrate = bitrates.Dequeue();
+            var result = SegmentCutTests.Success(input, workspace.CreateVideo($"clip-{input.Segments[0].Sequence}.mkv"));
+            return Task.FromResult(result with
+            {
+                SourceProbe = result.Segments[0].Probe! with
+                {
+                    FilePath = input.SourcePath, FileSizeBytes = (long)(bitrate * 10 / 8), DurationSeconds = 10
+                }
+            });
+        });
+        Assert.Equal(30, rig.Scheduler.Snapshot.HandoffThresholdSeconds);
+        await rig.Scheduler.OnGameplayStableAsync(Now);
+        foreach (var expectedBitrate in new[] { 15_800_000, 15_800_000, 30_000_000 })
+        {
+            await rig.Scheduler.OnEndKeyAsync(Now, true);
+            await rig.Output.NextSaveAsync();
+            rig.Output.ReleaseSave();
+            await rig.Scheduler.WhenIdleAsync();
+            await published.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            await rig.Scheduler.TickAsync(Now);
+            Assert.Equal(ReplayCapacityEstimator.Estimate(configuration, expectedBitrate).HandoffSeconds,
+                rig.Scheduler.Snapshot.HandoffThresholdSeconds);
+        }
+    }
+
     private static async Task BeginLongAsync(Rig rig)
     {
         await rig.Scheduler.OnGameplayStableAsync(Now - Stopwatch.Frequency);
@@ -51,47 +92,53 @@ public sealed partial class ReplaySaveSchedulerTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task ConfirmOrCompleteKeepsRawSourcesAndDefersTheShortOnlyCutter(bool completed)
+    public async Task ConfirmOrCompleteQueuesMultiSourceCutAfterBothSourcesAreFinalized(bool completed)
     {
-        var cuts = 0;
-        await using var rig = await StartAsync(handoffSeconds: 0.01, cut: (_, _) =>
+        var cutting = new TaskCompletionSource<SegmentCutRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var rig = await StartAsync(handoffSeconds: 0.01, cut: async (input, _) =>
         {
-            Interlocked.Increment(ref cuts);
-            throw new InvalidOperationException("Long handoffs must not be sent to the short-only cutter.");
+            cutting.TrySetResult(input);
+            await release.Task;
+            throw new IOException("Injected seam failure");
         });
-        await BeginLongAsync(rig);
-        await rig.Output.NextSaveAsync();
-        rig.Output.ReleaseSave();
-        await rig.Scheduler.WhenIdleAsync();
-        var end = Now;
-        if (completed) await rig.Scheduler.OnCompletedAsync(end);
-        else await rig.Scheduler.OnEndKeyAsync(end, true);
-        var stopping = await rig.Output.NextRecordStopAsync();
-        Assert.Equal(HandoffStatus.Stopping, stopping.Handoffs[0].Status);
-        Assert.Equal(end, stopping.Handoffs[0].EndTimestamp);
-        await rig.Scheduler.WhenIdleAsync().WaitAsync(TimeSpan.FromSeconds(5));
-        var route = workspace.Store.Load(rig.Route.RouteId);
-        var segment = Assert.Single(route.Segments);
-        Assert.Equal(end, segment.EndTimestamp);
-        Assert.Equal(SegmentStatus.Saved, segment.Status);
-        Assert.Equal(SegmentSliceStatus.Pending, segment.SliceStatus);
-        Assert.Equal(HandoffStatus.Captured, route.Handoffs[0].Status);
-        Assert.Equal(2, route.Media.Count);
-        Assert.All(route.Media, media => Assert.True(File.Exists(media.FilePath)));
-        Assert.False(route.ObsSessions[0].RecordingWasActive);
-        Assert.Equal(0, cuts);
-        Assert.Throws<InvalidOperationException>(() => new SegmentStateMachine(route, route.ObsSessions[0].Id)
-            .CreateCutRequest(route.SaveRequests[0].Id));
-        var recovery = await new SegmentCutRecovery(workspace.Store).RecoverAsync((_, _) =>
-            throw new InvalidOperationException("Long sources must stay intact during short-cut recovery."));
-        Assert.Equal(0, recovery.FailedSegments);
-        Assert.Equal(2, workspace.Store.Load(route.RouteId).Media.Count);
-        if (completed)
+        try
         {
-            Assert.Equal(RouteStatus.Completed, route.Status);
-            var commands = rig.Output.Commands.ToArray();
-            Assert.True(Array.IndexOf(commands, "StopRecord") < Array.IndexOf(commands, "StopReplayBuffer"));
+            await BeginLongAsync(rig);
+            await rig.Output.NextSaveAsync();
+            rig.Output.ReleaseSave();
+            await rig.Scheduler.WhenIdleAsync();
+            Assert.False(cutting.Task.IsCompleted);
+            var end = Now;
+            if (completed) await rig.Scheduler.OnCompletedAsync(end);
+            else await rig.Scheduler.OnEndKeyAsync(end, true);
+            var stopping = await rig.Output.NextRecordStopAsync();
+            Assert.Equal(HandoffStatus.Stopping, stopping.Handoffs[0].Status);
+            Assert.Equal(end, stopping.Handoffs[0].EndTimestamp);
+            await rig.Scheduler.WhenIdleAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            var input = await cutting.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var route = workspace.Store.Load(rig.Route.RouteId);
+            var segment = Assert.Single(route.Segments);
+            Assert.Equal(SegmentStatus.Saved, segment.Status);
+            Assert.Equal(end, segment.EndTimestamp);
+            Assert.Equal(HandoffStatus.Captured, route.Handoffs[0].Status);
+            Assert.NotNull(input.Recording);
+            Assert.False(route.ObsSessions[0].RecordingWasActive);
+            Assert.Equal(2, route.Media.Count);
+            Assert.All(route.Media, media => Assert.True(File.Exists(media.FilePath)));
+            if (completed)
+            {
+                Assert.Equal(RouteStatus.Completed, route.Status);
+                var commands = rig.Output.Commands.ToArray();
+                Assert.True(Array.IndexOf(commands, "StopRecord") < Array.IndexOf(commands, "StopReplayBuffer"));
+            }
         }
+        finally { release.TrySetResult(); }
+        await rig.Scheduler.DisposeAsync();
+        var failed = workspace.Store.Load(rig.Route.RouteId);
+        Assert.Equal(SegmentSliceStatus.Failed, failed.Segments[0].SliceStatus);
+        Assert.Equal(2, failed.Media.Count);
+        Assert.Null(rig.Scheduler.Failure);
     }
 
     [Theory]

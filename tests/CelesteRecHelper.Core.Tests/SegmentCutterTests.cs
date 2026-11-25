@@ -98,6 +98,37 @@ public sealed class SegmentCutterTests : IDisposable
     }
 
     [MediaToolsFact]
+    public async Task NonZeroContainerStartPreservesShortClipFramesAndBoundedPadding()
+    {
+        var source = Path.Combine(workspace.VideoDirectory, "offset-bframes.mkv");
+        await RunFfmpegAsync(["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=96x64:rate=20:duration=8",
+            "-f", "lavfi", "-i", "sine=sample_rate=48000:duration=8", "-map", "0:v", "-map", "1:a",
+            "-t", "8", "-c:v", "libx264", "-g", "20", "-keyint_min", "20", "-sc_threshold", "0", "-bf", "2",
+            "-c:a", "pcm_s16le", "-output_ts_offset", "5", "-y", source]);
+        var probe = await new MediaProbe(MediaToolsFactAttribute.Tool("ffprobe")).ProbeForStreamCopyAsync(source);
+        var origin = double.Parse(probe.RawMetadata.GetProperty("format").GetProperty("start_time").GetString()!,
+            System.Globalization.CultureInfo.InvariantCulture);
+        Assert.Equal(5, origin, 3);
+        var request = new SegmentCutRequest
+        {
+            RouteId = Guid.NewGuid(), SaveRequestId = Guid.NewGuid(), SourceMediaId = Guid.NewGuid(),
+            ObsSessionId = Guid.NewGuid(), SourcePath = source, OutputDirectory = workspace.VideoDirectory,
+            MapName = "Nonzero origin", ClockFrequency = 1000,
+            SaveRequestedAtTimestamp = (long)Math.Round((probe.DurationSeconds - origin) * 1000),
+            Segments = [new SegmentCutItem { SegmentId = Guid.NewGuid(), Sequence = 1, StartTimestamp = 2200, EndTimestamp = 3700 }]
+        };
+        var result = await new SegmentCutter(MediaToolsFactAttribute.Tool("ffmpeg"), MediaToolsFactAttribute.Tool("ffprobe")).CutAsync(request);
+        var item = Assert.Single(result.Segments);
+        Assert.True(item.Succeeded, item.Error);
+        Assert.InRange(item.Probe!.DurationSeconds, item.EndSeconds!.Value, item.EndSeconds.Value + 0.8);
+        var verifier = new HandoffVerifier(MediaToolsFactAttribute.Tool("ffmpeg"), MediaToolsFactAttribute.Tool("ffprobe"));
+        var expected = await verifier.ReadHashesAsync(source, origin + 2.2, 1.5);
+        var actual = await verifier.ReadHashesAsync(item.FilePath!, item.StartSeconds!.Value, item.EndSeconds.Value - item.StartSeconds.Value);
+        Assert.Equal(30, expected.Count);
+        Assert.Equal(expected.Select(f => f.Hash), actual.Select(f => f.Hash));
+    }
+
+    [MediaToolsFact]
     public async Task AReplayThatLostTheLogicalStartFailsWithoutPublishingAClip()
     {
         var source = Path.Combine(workspace.VideoDirectory, "short.mkv");

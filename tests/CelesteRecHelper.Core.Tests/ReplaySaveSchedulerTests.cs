@@ -382,7 +382,8 @@ public sealed partial class ReplaySaveSchedulerTests : IDisposable
     }
 
     private async Task<Rig> StartAsync(Action<RouteManifest>? persist = null, TimeSpan? timeout = null,
-        Func<SegmentCutRequest, CancellationToken, Task<SegmentCutResult>>? cut = null, double? handoffSeconds = null)
+        Func<SegmentCutRequest, CancellationToken, Task<SegmentCutResult>>? cut = null, double? handoffSeconds = null,
+        ReplayConfiguration? replayConfiguration = null)
     {
         var output = new Outputs(workspace);
         var server = await ObsTestServer.StartAsync(output.RunAsync);
@@ -399,7 +400,7 @@ public sealed partial class ReplaySaveSchedulerTests : IDisposable
         output.RouteId = route.RouteId;
         var scheduler = new ReplaySaveScheduler(new SegmentStateMachine(route, session.Id), capture,
             persist ?? workspace.Store.Save, server.Endpoint.AbsoluteUri, timeout, cut,
-            handoffSeconds is null ? null : new ObsRecordingSession(new ObsApi(client), workspace.VideoDirectory), handoffSeconds);
+            handoffSeconds is null ? null : new ObsRecordingSession(new ObsApi(client), workspace.VideoDirectory), handoffSeconds, replayConfiguration);
         return new Rig(scheduler, route, output, capture, client, server);
     }
 

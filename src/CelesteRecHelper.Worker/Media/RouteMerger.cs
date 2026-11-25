@@ -97,7 +97,7 @@ public sealed class RouteMerger(string ffmpeg, string ffprobe)
             File.Move(temporary, output, overwrite: true);
             foreach (var path in intermediates) TryDelete(path);
             return new RouteMergeResult(request.JobId, request.RouteId, output, request.Partial,
-                request.Clips.Count, request.Clips.Sum(clip => clip.EndSeconds - clip.StartSeconds), final with { FilePath = output });
+                request.Clips.Select(clip => clip.SegmentId).Distinct().Count(), request.Clips.Sum(clip => clip.EndSeconds - clip.StartSeconds), final with { FilePath = output });
         }
         finally { TryDelete(temporary); }
     }
@@ -135,7 +135,8 @@ public sealed class RouteMerger(string ffmpeg, string ffprobe)
         if (request.JobId == Guid.Empty || request.RouteId == Guid.Empty || request.Crf is < 0 or > 51 ||
             !Path.IsPathFullyQualified(request.OutputPath) ||
             !Path.GetExtension(request.OutputPath).Equals(".mkv", StringComparison.OrdinalIgnoreCase) || request.Clips.Count == 0 ||
-            request.Clips.Select(clip => clip.SegmentId).Distinct().Count() != request.Clips.Count ||
+            request.Clips.Select((clip, index) => (clip.SegmentId, index)).GroupBy(item => item.SegmentId)
+                .Any(group => group.Last().index - group.First().index + 1 != group.Count()) ||
             request.Clips.Where((clip, index) => clip.Sequence != index + 1 || clip.SegmentId == Guid.Empty ||
                 !Path.IsPathFullyQualified(clip.FilePath) || !double.IsFinite(clip.StartSeconds) || !double.IsFinite(clip.EndSeconds) ||
                 clip.StartSeconds < 0 || clip.EndSeconds <= clip.StartSeconds ||

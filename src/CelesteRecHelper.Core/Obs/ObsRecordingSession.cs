@@ -4,7 +4,7 @@ using CelesteRecHelper.Core.Models;
 namespace CelesteRecHelper.Core.Obs;
 
 /// <summary>Ordinary recording used during handoff. A successful RPC response is not an output-state event.</summary>
-public sealed class ObsRecordingSession(ObsApi api, string expectedDirectory)
+public sealed class ObsRecordingSession(ObsApi api, string expectedDirectory) : IObsRecordingSession
 {
     private bool owned;
     private Guid connectionId;

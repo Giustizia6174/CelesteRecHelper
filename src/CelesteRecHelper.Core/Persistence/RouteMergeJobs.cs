@@ -13,14 +13,19 @@ public sealed class RouteMergeJobs(ManifestStore store)
         if (route.Segments.Any(segment => segment.SliceStatus != SegmentSliceStatus.Succeeded)) return MergeReadiness.Uncut;
         foreach (var segment in route.Segments)
         {
-            if (segment.Media.Count != 1) return MergeReadiness.InvalidReferences;
-            var reference = segment.Media[0];
-            var media = route.Media.SingleOrDefault(asset => asset.Id == reference.MediaId);
-            if (media is null || media.Kind != MediaKind.SegmentClip || media.ObsSessionId != segment.ObsSessionId ||
-                !Path.IsPathFullyQualified(media.FilePath) || reference.StartTimestamp != segment.StartTimestamp ||
-                reference.EndTimestamp != segment.EndTimestamp || reference.StartSeconds is not { } start ||
-                reference.EndSeconds is not { } end || !double.IsFinite(start) || !double.IsFinite(end) || start < 0 || end <= start)
-                return MergeReadiness.InvalidReferences;
+            if (segment.Media.Count == 0) return MergeReadiness.InvalidReferences;
+            var next = segment.StartTimestamp;
+            foreach (var reference in segment.Media)
+            {
+                var media = route.Media.SingleOrDefault(asset => asset.Id == reference.MediaId);
+                if (media is null || media.Kind != MediaKind.SegmentClip || media.ObsSessionId != segment.ObsSessionId ||
+                    !Path.IsPathFullyQualified(media.FilePath) || reference.StartTimestamp != next ||
+                    reference.EndTimestamp <= reference.StartTimestamp || reference.StartSeconds is not { } start ||
+                    reference.EndSeconds is not { } end || !double.IsFinite(start) || !double.IsFinite(end) || start < 0 || end <= start)
+                    return MergeReadiness.InvalidReferences;
+                next = reference.EndTimestamp;
+            }
+            if (next != segment.EndTimestamp) return MergeReadiness.InvalidReferences;
         }
         return route.ObsSessions.Count == 0 ? MergeReadiness.InvalidReferences : MergeReadiness.Ready;
     }
@@ -39,19 +44,20 @@ public sealed class RouteMergeJobs(ManifestStore store)
             JobId = jobId, RouteId = route.RouteId, MapName = route.MapName, MapSid = route.MapSid,
             AreaMode = route.AreaMode, RouteCreatedAtUtc = route.CreatedAtUtc, Partial = partial, Crf = crf,
             OutputPath = outputPath,
-            Clips = route.Segments.Select((segment, index) => new RouteMergeClip
-            {
-                SegmentId = segment.Id, Sequence = index + 1,
-                FilePath = route.Media.Single(media => media.Id == segment.Media[0].MediaId).FilePath,
-                StartSeconds = segment.Media[0].StartSeconds!.Value, EndSeconds = segment.Media[0].EndSeconds!.Value
-            }).ToList()
+            Clips = route.Segments.SelectMany(segment => segment.Media.Select(reference => (segment, reference)))
+                .Select((part, index) => new RouteMergeClip
+                {
+                    SegmentId = part.segment.Id, Sequence = index + 1,
+                    FilePath = route.Media.Single(media => media.Id == part.reference.MediaId).FilePath,
+                    StartSeconds = part.reference.StartSeconds!.Value, EndSeconds = part.reference.EndSeconds!.Value
+                }).ToList()
         };
         var requestPath = store.GetJobRequestPath(jobId);
         AtomicJsonFile.Write(requestPath, request);
         var status = new BackgroundJobStatus
         {
             JobId = jobId, RouteId = route.RouteId, Kind = "route-merge", State = BackgroundJobState.Pending,
-            RequestPath = requestPath, ResultPath = store.GetJobResultPath(jobId), TotalSegments = request.Clips.Count, Phase = "pending"
+            RequestPath = requestPath, ResultPath = store.GetJobResultPath(jobId), TotalSegments = route.Segments.Count, Phase = "pending"
         };
         store.SaveJobStatus(status);
         return status;

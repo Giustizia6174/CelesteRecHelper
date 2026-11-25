@@ -5,8 +5,10 @@ namespace CelesteRecHelper.Core.Recording;
 
 public sealed partial class ReplaySaveScheduler
 {
-    private readonly ObsRecordingSession? recording;
-    private readonly double? handoffSeconds;
+    private readonly IObsRecordingSession? recording;
+    private double? handoffSeconds;
+    private readonly ReplayConfiguration? replayConfiguration;
+    private double measuredBitsPerSecond;
     private CancellationTokenSource? overlapCancellation;
 
     /// <summary>Called periodically by the game; it queues decisions, never OBS work, on the caller's thread.</summary>
@@ -159,6 +161,15 @@ public sealed partial class ReplaySaveScheduler
                 }
                 Persist();
                 if (handoff.Status == HandoffStatus.Discarded) DeleteDiscardedHandoffMedia(handoff);
+                if (handoff.Status == HandoffStatus.Captured && cut is not null)
+                {
+                    try { QueueCut(machine.CreateCutRequest(handoff.SaveRequestId!.Value)); }
+                    catch (Exception e)
+                    {
+                        machine.OnCutFailed(handoff.SaveRequestId!.Value, e.Message);
+                        Persist();
+                    }
+                }
                 return true;
             }).ConfigureAwait(false);
         }

@@ -31,6 +31,7 @@ internal sealed class RecordingHud : Entity
     }
     public override void Render()
     {
+        if (!CelesteRecHelperModule.Settings.ShowRecordingHud) return;
         var state = view();
         if (state is null) return;
         const float scale = 0.45f;

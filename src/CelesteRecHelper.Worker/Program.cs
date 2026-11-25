@@ -5,12 +5,13 @@ using System.Text.Json.Serialization;
 using CelesteRecHelper.Core.Models;
 using CelesteRecHelper.Core.Obs;
 using CelesteRecHelper.Core.Persistence;
+using CelesteRecHelper.Core.Recording;
 using CelesteRecHelper.Worker.Media;
 
 var json = new JsonSerializerOptions { WriteIndented = true, Converters = { new JsonStringEnumConverter() } };
 if (args.Length == 0 || args is ["--help"] or ["-h"])
 {
-    Console.WriteLine("CelesteRecHelper.Worker — stage 4");
+    Console.WriteLine("CelesteRecHelper.Worker — stage 5");
     Console.WriteLine("routes <data-directory>");
     Console.WriteLine("probe <video> [--ffprobe <executable>] [--output <json>]");
     Console.WriteLine("merge-route <jobs/<job-id>/request.json> [--ffmpeg <executable>] [--ffprobe <executable>]");
@@ -39,7 +40,7 @@ try
     var allowed = args[0] switch
     {
         "routes" => Array.Empty<string>(),
-        "watch-replay" => Array.Empty<string>(),
+        "watch-replay" or "watch-recording" => Array.Empty<string>(),
         "probe" => ["--ffprobe", "--output"],
         "merge-route" => ["--ffmpeg", "--ffprobe"],
         "cut-segments" => ["--ffmpeg", "--ffprobe", "--output"],
@@ -53,7 +54,7 @@ try
     string Option(string key, string fallback) => options.GetValueOrDefault(key, fallback);
     object result;
     var resultCode = 0;
-    if (args[0] == "watch-replay" && positional.Count == 0)
+    if (args[0] is "watch-replay" or "watch-recording" && positional.Count == 0)
     {
         shutdown.CancelAfter(Timeout.InfiniteTimeSpan);
         var request = JsonSerializer.Deserialize<ObsReplayGuardOptions>(await Console.In.ReadLineAsync(shutdown.Token)
@@ -71,6 +72,20 @@ try
             var released = Task.Run(() => WaitForReleaseAsync(Console.In, shutdown.Token));
             await using var client = new ObsWebSocketClient(new Uri(request.Endpoint), request.Password);
             await client.ConnectAsync(shutdown.Token);
+            if (args[0] == "watch-recording")
+            {
+                if (request.OutputDirectory is null || !Path.IsPathFullyQualified(request.OutputDirectory))
+                    throw new InvalidDataException("The recording guard requires an absolute output directory.");
+                var recording = await new ObsRecordingGuard(new ObsApi(client), new ManifestStore(request.DataDirectory))
+                    .WatchAsync(request.Endpoint, request.ProfileName, request.OutputDirectory, parentExited, released, async start =>
+                    {
+                        await Console.Out.WriteLineAsync(JsonSerializer.Serialize(start));
+                        await Console.Out.FlushAsync();
+                    }, shutdown.Token);
+                try { await Console.Out.WriteLineAsync(JsonSerializer.Serialize(recording)); }
+                catch (IOException) { }
+                return recording.Warning is null ? 0 : 1;
+            }
             var outcome = await new ObsReplayGuard(new ObsApi(client), new ManifestStore(request.DataDirectory))
                 .WatchAsync(request.Endpoint, request.ProfileName, parentExited, released, async () =>
                 {
@@ -183,8 +198,13 @@ catch (Exception e) when (e is IOException or InvalidDataException or Unauthoriz
     or OperationCanceledException or ObsRequestException or ObsAuthenticationException or System.ComponentModel.Win32Exception
     or System.Net.WebSockets.WebSocketException)
 {
-    try { Console.Error.WriteLine(e is OperationCanceledException ? "The operation was cancelled or timed out." : e.Message); }
-    catch (IOException) when (args[0] == "watch-replay") { /* The owning game already exited. */ }
+    try
+    {
+        Console.Error.WriteLine(args[0] == "watch-recording"
+            ? JsonSerializer.Serialize(RecordingFailureClassifier.Classify(e, RecordingFailureStage.Stop))
+            : e is OperationCanceledException ? "The operation was cancelled or timed out." : e.Message);
+    }
+    catch (IOException) when (args[0] is "watch-replay" or "watch-recording") { /* The owning game already exited. */ }
     return 1;
 }
 

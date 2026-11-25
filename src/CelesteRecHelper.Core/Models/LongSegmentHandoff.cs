@@ -24,4 +24,5 @@ public sealed record LongSegmentHandoff
     public bool DiscardRequested { get; set; }
     public bool StopAttempted { get; set; }
     public string? FailureReason { get; set; }
+    public OverlapEvidence? Seam { get; set; }
 }

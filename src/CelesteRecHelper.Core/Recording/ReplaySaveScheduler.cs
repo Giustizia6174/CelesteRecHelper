@@ -38,7 +38,7 @@ public sealed partial class ReplaySaveScheduler : IAsyncDisposable
     public ReplaySaveScheduler(SegmentStateMachine machine, ObsCaptureSession capture,
         Action<RouteManifest> persist, string endpoint, TimeSpan? saveTimeout = null,
         Func<SegmentCutRequest, CancellationToken, Task<SegmentCutResult>>? cut = null,
-        ObsRecordingSession? recording = null, double? handoffSeconds = null)
+        IObsRecordingSession? recording = null, double? handoffSeconds = null, ReplayConfiguration? replayConfiguration = null)
     {
         ArgumentNullException.ThrowIfNull(machine);
         ArgumentNullException.ThrowIfNull(capture);
@@ -51,6 +51,7 @@ public sealed partial class ReplaySaveScheduler : IAsyncDisposable
         this.cut = cut;
         this.recording = recording;
         this.handoffSeconds = handoffSeconds;
+        this.replayConfiguration = replayConfiguration;
         if ((recording is null) != (handoffSeconds is null) ||
             handoffSeconds is { } threshold && (!double.IsFinite(threshold) || threshold < 0))
             throw new ArgumentException("Handoff requires both a recording session and a non-negative threshold.");
@@ -253,7 +254,7 @@ public sealed partial class ReplaySaveScheduler : IAsyncDisposable
                 {
                     RouteId = request.RouteId, SaveRequestId = request.SaveRequestId,
                     SourceMediaId = request.SourceMediaId, ObsSessionId = request.ObsSessionId,
-                    SourcePath = request.SourcePath,
+                    SourcePath = request.SourcePath, RecordingMediaId = request.Recording?.MediaId,
                     Segments = request.Segments.Select(item => new SegmentCutItemResult
                     {
                         SegmentId = item.SegmentId, Sequence = item.Sequence, Succeeded = false, Error = e.Message
@@ -267,6 +268,15 @@ public sealed partial class ReplaySaveScheduler : IAsyncDisposable
                     if (storageFailure is not null) return false;
                     try { machine.ApplyCutResult(result); }
                     catch (Exception e) { machine.OnCutFailed(request.SaveRequestId, e.Message); }
+                    if (result.SourceProbe is { } probe && replayConfiguration is not null &&
+                        probe.FileSizeBytes > 0 && probe.DurationSeconds > 0 && double.IsFinite(probe.DurationSeconds) &&
+                        Path.GetFullPath(probe.FilePath).Equals(Path.GetFullPath(request.SourcePath),
+                            OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+                    {
+                        // Retain the highest observed average bitrate and the estimator's existing safety margins.
+                        measuredBitsPerSecond = Math.Max(measuredBitsPerSecond, probe.FileSizeBytes * 8.0 / probe.DurationSeconds);
+                        handoffSeconds = ReplayCapacityEstimator.Estimate(replayConfiguration, measuredBitsPerSecond).HandoffSeconds;
+                    }
                     Persist();
                     SegmentCutFiles.RemoveUnusedReplays(machine, PersistRoute);
                     return true;
@@ -335,7 +345,7 @@ public sealed partial class ReplaySaveScheduler : IAsyncDisposable
         Volatile.Write(ref snapshot, new ReplaySaveSnapshot(route.RouteId, route.Status, recorded, saved, failed,
             busy, capture.OwnsReplayBuffer, failure, cutSegments, pendingCuts, failedCuts,
             machine.ActiveHandoff?.Status, route.Segments.Count(s => s.HandoffId is not null &&
-                s.Status == SegmentStatus.Saved && s.SliceStatus != SegmentSliceStatus.Succeeded)));
+                s.Status == SegmentStatus.Saved && s.SliceStatus != SegmentSliceStatus.Succeeded), handoffSeconds));
     }
 
     private void FailUnassignedSegments(string reason)

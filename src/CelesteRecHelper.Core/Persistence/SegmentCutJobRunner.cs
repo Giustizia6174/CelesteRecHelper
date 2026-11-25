@@ -31,6 +31,7 @@ public sealed class SegmentCutJobRunner(ManifestStore store, Func<string, string
                 var result = AtomicJsonFile.Read<SegmentCutResult>(resultPath);
                 if (result.RouteId != request.RouteId || result.SaveRequestId != request.SaveRequestId ||
                     result.SourceMediaId != request.SourceMediaId || result.ObsSessionId != request.ObsSessionId ||
+                    result.RecordingMediaId != request.Recording?.MediaId ||
                     !Path.GetFullPath(result.SourcePath).Equals(Path.GetFullPath(request.SourcePath),
                         OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal) ||
                     !result.Segments.Select(item => item.SegmentId).Order().SequenceEqual(request.Segments.Select(item => item.SegmentId).Order()))

@@ -1,4 +1,6 @@
 modoptions_celesterechelper_title= Celeste Rec Helper
+modoptions_celesterechelper_showhud= Show recording helper HUD
+modoptions_celesterechelper_showhud_help= Show status and error messages for development and testing; off by default.
 modoptions_celesterechelper_enabled= Enable recording helper
 modoptions_celesterechelper_endsegment= Confirm segment end
 modoptions_celesterechelper_undo= Undo last end point

@@ -7,6 +7,7 @@ namespace Celeste.Mod.CelesteRecHelper;
 internal sealed class MediaWorkerClient
 {
     private readonly string executable;
+    public string Executable => executable;
     private readonly string dataDirectory;
     private readonly SegmentCutJobRunner jobs;
 

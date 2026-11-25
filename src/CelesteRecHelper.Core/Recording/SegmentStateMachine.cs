@@ -155,6 +155,7 @@ public sealed partial class SegmentStateMachine
     /// <summary>Builds an immutable worker request for the replay file attached to a saved OBS request.</summary>
     public SegmentCutRequest CreateCutRequest(Guid requestId)
     {
+        if (route.Handoffs.Any(h => h.SaveRequestId == requestId)) return CreateHandoffCutRequest(requestId);
         var request = GetRequest(requestId);
         if (request.Status != SaveRequestStatus.Saved || string.IsNullOrWhiteSpace(request.OutputPath))
             throw new InvalidOperationException("Only a completed replay save can be cut.");
@@ -199,6 +200,7 @@ public sealed partial class SegmentStateMachine
     public SegmentCutApplyResult ApplyCutResult(SegmentCutResult result)
     {
         ArgumentNullException.ThrowIfNull(result);
+        if (route.Handoffs.Any(h => h.SaveRequestId == result.SaveRequestId)) return ApplyHandoffCutResult(result);
         if (result.RouteId != route.RouteId || result.ObsSessionId != session.Id)
             throw new ArgumentException("The cut result does not belong to this route or OBS session.", nameof(result));
         var request = GetRequest(result.SaveRequestId);
@@ -283,6 +285,11 @@ public sealed partial class SegmentStateMachine
             route.CurrentLife?.PendingMedia.Any(reference => reference.MediaId == mediaId) == true)
             throw new InvalidOperationException("Cannot remove media that is still referenced by the route.");
         route.Media.RemoveAll(media => media.Id == mediaId);
+        foreach (var handoff in route.Handoffs)
+        {
+            if (handoff.ReplayMediaId == mediaId) handoff.ReplayMediaId = null;
+            if (handoff.RecordingMediaId == mediaId) handoff.RecordingMediaId = null;
+        }
     }
 
     private EndSegmentResult RecordEnd(long timestamp)

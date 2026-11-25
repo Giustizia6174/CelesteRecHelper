@@ -9,6 +9,10 @@ public sealed class CelesteRecHelperModuleSettings : EverestModuleSettings
     [SettingName("modoptions_celesterechelper_enabled")]
     public bool Enabled { get; set; }
 
+    [SettingName("modoptions_celesterechelper_showhud")]
+    [SettingSubText("modoptions_celesterechelper_showhud_help")]
+    public bool ShowRecordingHud { get; set; }
+
     [SettingName("modoptions_celesterechelper_endsegment")]
     [DefaultButtonBinding((Buttons)0, Keys.F8)]
     public ButtonBinding EndSegment { get; set; } = new();

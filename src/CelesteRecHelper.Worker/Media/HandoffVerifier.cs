@@ -53,10 +53,14 @@ public sealed class HandoffVerifier(string ffmpeg, string ffprobe)
         {
             UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true
         };
-        var start = startSeconds.ToString("R", CultureInfo.InvariantCulture);
-        var end = (startSeconds + durationSeconds).ToString("R", CultureInfo.InvariantCulture);
-        foreach (var argument in new[] { "-v", "error", "-i", Path.GetFullPath(path), "-map", "0:v:0", "-an",
-                     "-vf", $"trim=start={start}:end={end},scale=160:90:flags=area,format=gray", "-fps_mode", "passthrough",
+        var seek = Math.Max(0, startSeconds - 1).ToString("0.#########", CultureInfo.InvariantCulture);
+        var start = startSeconds.ToString("0.#########", CultureInfo.InvariantCulture);
+        var end = (startSeconds + durationSeconds).ToString("0.#########", CultureInfo.InvariantCulture);
+        // Preserve raw PTS through seek preroll; the trim filter alone selects the exact window.
+        foreach (var argument in new[] { "-v", "error", "-copyts", "-seek_timestamp", "1", "-ss", seek, "-noaccurate_seek",
+                     "-t", (durationSeconds + 2).ToString("0.#########", CultureInfo.InvariantCulture),
+                     "-i", Path.GetFullPath(path), "-map", "0:v:0", "-an",
+                     "-vf", $"trim=start={start}:end={end},scale=160:90:flags=area,format=gray", "-enc_time_base", "1:1000000", "-fps_mode", "passthrough",
                      "-f", "framemd5", "-" }) info.ArgumentList.Add(argument);
         using var process = Process.Start(info) ?? throw new IOException("Could not start ffmpeg frame comparison.");
         var stderr = process.StandardError.ReadToEndAsync(ct);

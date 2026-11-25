@@ -23,14 +23,15 @@ public sealed class RouteMergeJob(string ffmpeg, string ffprobe)
         var status = new BackgroundJobStatus
         {
             JobId = request.JobId, RouteId = request.RouteId, Kind = "route-merge", State = BackgroundJobState.Running,
-            RequestPath = requestPath, ResultPath = resultPath, TotalSegments = request.Clips.Count,
+            RequestPath = requestPath, ResultPath = resultPath, TotalSegments = request.Clips.Select(clip => clip.SegmentId).Distinct().Count(),
             WorkerProcessId = process.Id, WorkerStartedAtUtc = process.StartTime.ToUniversalTime()
         };
         try
         {
             var result = await new RouteMerger(ffmpeg, ffprobe).MergeAsync(request, folder, (phase, completed, progress) =>
             {
-                status = status with { Phase = phase, CompletedSegments = completed, Progress = progress, UpdatedAtUtc = DateTimeOffset.UtcNow };
+                status = status with { Phase = phase, CompletedSegments = request.Clips.Take(completed).Select(clip => clip.SegmentId)
+                    .Except(request.Clips.Skip(completed).Select(clip => clip.SegmentId)).Count(), Progress = progress, UpdatedAtUtc = DateTimeOffset.UtcNow };
                 AtomicJsonFile.Write(statusPath, status);
             }, ct).ConfigureAwait(false);
             AtomicJsonFile.Write(resultPath, result);

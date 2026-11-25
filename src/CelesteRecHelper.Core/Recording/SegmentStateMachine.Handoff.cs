@@ -59,7 +59,7 @@ public sealed partial class SegmentStateMachine
             throw new InvalidOperationException("A confirmed handoff must retain both completed source files.");
         var segment = route.Segments.Single(s => s.Id == handoff.SegmentId);
         var request = GetRequest(handoff.SaveRequestId!.Value);
-        // These references describe raw, overlapping coverage. They must never be sent to the short-only cutter.
+        // Raw coverage overlaps; the handoff cutter publishes ordered, non-overlapping clip references.
         var replayEnd = Math.Min(segment.EndTimestamp, request.RequestedAtTimestamp);
         segment.Media.Add(new MediaReference
         {

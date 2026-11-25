@@ -51,6 +51,18 @@ public sealed class HandoffVerifierTests : IDisposable
         Assert.Null(result.Evidence.RecordingSeamSeconds);
     }
 
+    [MediaToolsFact]
+    public async Task BoundedFrameReadingPreservesTheTimestampAndImagesOfALaterWindow()
+    {
+        var original = Path.Combine(workspace.VideoDirectory, "longer.mkv");
+        await Ffmpeg("-f", "lavfi", "-i", "testsrc2=size=96x64:rate=20:duration=20", "-c:v", "libx264", "-g", "40", "-bf", "2", original);
+        var verifier = new HandoffVerifier(MediaToolsFactAttribute.Tool("ffmpeg"), MediaToolsFactAttribute.Tool("ffprobe"));
+        var full = await verifier.ReadHashesAsync(original, 0, 20);
+        var window = await verifier.ReadHashesAsync(original, 12, 3);
+        Assert.Equal(full.Where(f => f.Seconds >= 12 && f.Seconds < 15), window);
+        Assert.Equal(60, window.Count);
+    }
+
     private static HandoffCapture Capture(string replay, string record) => new(Guid.NewGuid(), 1000,
         new ObsDiagnostics("test", "test", "test", Path.GetDirectoryName(replay)!, false, false, true,
             new ReplayConfiguration("Advanced", true, 300, 0, "ffv1", true, true, true),

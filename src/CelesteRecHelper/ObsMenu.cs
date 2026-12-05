@@ -133,8 +133,7 @@ internal sealed class ObsMenu(CelesteRecHelperModule module) : IAsyncDisposable
 
     private async Task RunWorkerAsync(string[] arguments, CancellationToken ct, bool allowInconclusive = false)
     {
-        var directory = module.Metadata.PathDirectory;
-        var executable = Path.Combine(directory, "worker", "CelesteRecHelper.Worker.exe");
+        var executable = module.WorkerExecutable;
         var info = new ProcessStartInfo(executable)
         {
             UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true

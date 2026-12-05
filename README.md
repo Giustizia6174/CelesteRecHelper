@@ -18,6 +18,14 @@ Everest 录制助手：控制 OBS 回放缓存，只保存你确认的成功片�
 
 阶段 5 已接通长片段采集、多素材切片、当前命撤销、素材引用清理和保存故障恢复。Release 构建 0 警告、0 错误，304 项测试全部通过；真实 OBS 采集、Worker 双素材切片与成片验证通过。本机已部署新版；本轮集成记录见本地 `docs/validation/2026-11-30-stage5-acceptance.md`（核查记录不入库）。游戏内按键与菜单仍需实际游玩核查。
 
+## 打包发布
+
+```powershell
+.\pack.ps1          # Release 构建、测试，生成 dist\CelesteRecHelper-<版本>.zip
+```
+
+zip 可以直接放进游戏的 `Mods` 文件夹使用，里面包含模组、自带 .NET 运行时的 Worker（玩家无需安装 .NET）、ffmpeg/ffprobe 及许可说明（见 [THIRD_PARTY.md](THIRD_PARTY.md)）。以 zip 安装时，Worker 和 ffmpeg 会在首次使用时解压到 `Mods/Cache/CelesteRecHelper/`；更新 zip 后会重新解压。打包前需要把 `ffmpeg.exe`、`ffprobe.exe` 放进 `tools/`。
+
 ## 使用
 
 1. OBS：在"工具 → WebSocket 服务器设置"启用服务器；回放缓存建议 5 分钟以上，关键帧间隔 1–2 秒。普通录制和回放缓存保持停止。

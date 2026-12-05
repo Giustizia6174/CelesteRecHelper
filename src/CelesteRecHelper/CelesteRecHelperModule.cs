@@ -22,6 +22,10 @@ public sealed class CelesteRecHelperModule : EverestModule
 
     public CelesteRecHelperModule() => Instance = this;
 
+    /// <summary>Folder installs run the Worker in place; zip installs extract it once to Mods/Cache.</summary>
+    internal string WorkerExecutable => BundledTools.ResolveWorker(Metadata.PathDirectory, Metadata.PathArchive,
+        Path.Combine(Everest.Loader.PathCache, "CelesteRecHelper"));
+
     public override void Load()
     {
         // Recovery is required even when recording is disabled.
@@ -30,7 +34,7 @@ public sealed class CelesteRecHelperModule : EverestModule
             Manifests = new ManifestStore(Path.Combine(Everest.PathSettings, "CelesteRecHelper"));
             Recovery = new StartupRecovery(Manifests).Recover();
             obsMenu = new ObsMenu(this);
-            var worker = Path.Combine(Metadata.PathDirectory, "worker", "CelesteRecHelper.Worker.exe");
+            var worker = WorkerExecutable;
             mergeMenu = new MergeMenu(Manifests, worker);
             recording = new GameRecordingAdapter(Manifests, worker, () => mergeMenu?.PollAnnouncements());
             Logger.Log(LogLevel.Info, "CelesteRecHelper",

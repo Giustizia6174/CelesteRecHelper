@@ -57,7 +57,12 @@ try {
     foreach ($name in @('CelesteRecHelper.dll', 'CelesteRecHelper.pdb', 'CelesteRecHelper.deps.json', 'CelesteRecHelper.Core.dll', 'CelesteRecHelper.Core.pdb')) {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot "src\CelesteRecHelper\bin\$Configuration\net8.0\$name") -Destination (Join-Path $stageDirectory 'bin') -Force
     }
-    & $dotnetCommand publish src/CelesteRecHelper.Worker/CelesteRecHelper.Worker.csproj --configuration $Configuration --no-restore --output (Join-Path $stageDirectory 'worker') --nologo
+    # Self-contained: players do not need a separate .NET runtime. Clear stale framework-dependent output first.
+    $workerDirectory = Join-Path $stageDirectory 'worker'
+    if (Test-Path -LiteralPath $workerDirectory) { Remove-Item -LiteralPath $workerDirectory -Recurse -Force }
+    & $dotnetCommand publish src/CelesteRecHelper.Worker/CelesteRecHelper.Worker.csproj --configuration $Configuration `
+        --runtime win-x64 --self-contained true --output $workerDirectory --nologo `
+        -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=none -p:InvariantGlobalization=false
     if ($LASTEXITCODE -ne 0) { throw 'Worker publish failed.' }
     $probeBinary = Join-Path $PSScriptRoot 'tools\ffprobe.exe'
     if (Test-Path -LiteralPath $probeBinary) {

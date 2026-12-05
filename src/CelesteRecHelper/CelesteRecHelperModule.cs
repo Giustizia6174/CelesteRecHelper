@@ -47,6 +47,7 @@ public sealed class CelesteRecHelperModule : EverestModule
     {
         base.CreateModMenuSection(menu, inGame, snapshot);
         obsMenu?.AddTo(menu);
+        recording?.AddRecoveryMenu(menu);
         mergeMenu?.AddTo(menu);
     }
 

@@ -16,7 +16,7 @@ public sealed partial class ReplaySaveSchedulerTests
         var bitrates = new Queue<double>([15_800_000, 10_000_000, 30_000_000]);
         var published = Channel.CreateUnbounded<int>();
         var lastCount = 0;
-        await using var rig = await StartAsync(handoffSeconds: 30, replayConfiguration: configuration, persist: route =>
+        await using var rig = await StartAsync(handoffSeconds: 30, replayConfiguration: configuration, replayQuality: "HQ", persist: route =>
         {
             workspace.Store.Save(route);
             var count = route.Segments.Count(s => s.SliceStatus == SegmentSliceStatus.Succeeded);
@@ -45,6 +45,8 @@ public sealed partial class ReplaySaveSchedulerTests
             await rig.Scheduler.TickAsync(Now);
             Assert.Equal(ReplayCapacityEstimator.Estimate(configuration, expectedBitrate).HandoffSeconds,
                 rig.Scheduler.Snapshot.HandoffThresholdSeconds);
+            Assert.Equal(ReplayCapacityEstimator.Estimate(configuration, expectedBitrate).Seconds,
+                rig.Capture.ReplayCoverageSeconds);
         }
     }
 
@@ -402,6 +404,7 @@ public sealed partial class ReplaySaveSchedulerTests
         Assert.Equal(1, rig.Output.Commands.Count(c => c == "StopRecord"));
         Assert.True(route.ObsSessions[0].RecordingWasActive);
         Assert.Equal(HandoffStatus.Failed, route.Handoffs[0].Status);
-        Assert.Equal(RecordingFailureStage.Stop, route.LastFailure!.Stage);
+        Assert.Equal(RecordingFailureStage.Stop, route.LastStopFailure!.Stage);
+        Assert.Null(route.LastFailure);
     }
 }

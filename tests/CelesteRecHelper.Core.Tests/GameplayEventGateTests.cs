@@ -101,4 +101,19 @@ public sealed class GameplayEventGateTests
         Assert.True(gate.TryFinishCompletion(5100));
         Assert.False(gate.HasLife);
     }
+
+    [Fact]
+    public void UndoRequiresANewPressDuringStableLivingGameplay()
+    {
+        var gate = new GameplayEventGate(1000);
+        Assert.Equal(new UndoFrameActions(false, true), gate.ObserveUndo(false, true));
+        Assert.Equal(new GameplayFrameActions(true, false, false), gate.Observe(100, true, false));
+        Assert.Equal(new UndoFrameActions(false, false), gate.ObserveUndo(true, true));
+        gate.ObserveUndo(true, false);
+        Assert.Equal(new UndoFrameActions(true, false), gate.ObserveUndo(true, true));
+        Assert.True(gate.OnDeath());
+        Assert.False(gate.OnDeath());
+        gate.ObserveUndo(false, false);
+        Assert.Equal(new UndoFrameActions(false, true), gate.ObserveUndo(false, true));
+    }
 }

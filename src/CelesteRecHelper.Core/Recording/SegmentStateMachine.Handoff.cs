@@ -13,11 +13,11 @@ public sealed partial class SegmentStateMachine
         if (!double.IsFinite(thresholdSeconds) || thresholdSeconds < 0)
             throw new ArgumentOutOfRangeException(nameof(thresholdSeconds));
         if (route.Status != RouteStatus.Recording || route.CurrentLife is not { } life || ActiveHandoff is not null ||
-            timestamp < life.PendingStartTimestamp ||
-            (timestamp - life.PendingStartTimestamp) / (double)session.Clock.Frequency < thresholdSeconds) return null;
+            timestamp < PendingCaptureStartTimestamp ||
+            (timestamp - PendingCaptureStartTimestamp) / (double)session.Clock.Frequency < thresholdSeconds) return null;
         var handoff = new LongSegmentHandoff
         {
-            ObsSessionId = session.Id, LifeId = life.Id, StartTimestamp = life.PendingStartTimestamp,
+            ObsSessionId = session.Id, LifeId = life.Id, StartTimestamp = PendingCaptureStartTimestamp,
             RequestedAtTimestamp = timestamp
         };
         route.Handoffs.Add(handoff);
@@ -38,7 +38,7 @@ public sealed partial class SegmentStateMachine
 
     public void CompleteHandoff(LongSegmentHandoff handoff, SavedRecording? recording)
     {
-        if (recording is not null)
+        if (recording is not null && handoff.RecordingMediaId is null)
         {
             handoff.Recording = recording;
             var asset = new MediaAsset
@@ -57,7 +57,7 @@ public sealed partial class SegmentStateMachine
         }
         if (handoff.ReplayMediaId is null || recording is null)
             throw new InvalidOperationException("A confirmed handoff must retain both completed source files.");
-        var segment = route.Segments.Single(s => s.Id == handoff.SegmentId);
+        var segment = route.CaptureSegments.Single(s => s.Id == handoff.SegmentId);
         var request = GetRequest(handoff.SaveRequestId!.Value);
         // Raw coverage overlaps; the handoff cutter publishes ordered, non-overlapping clip references.
         var replayEnd = Math.Min(segment.EndTimestamp, request.RequestedAtTimestamp);
@@ -74,6 +74,7 @@ public sealed partial class SegmentStateMachine
         segment.SaveRequestId = request.Id;
         segment.Status = SegmentStatus.Saved;
         handoff.Status = HandoffStatus.Captured;
+        RefreshCompositeSegments();
     }
 
     private void DiscardActiveHandoff(long timestamp)

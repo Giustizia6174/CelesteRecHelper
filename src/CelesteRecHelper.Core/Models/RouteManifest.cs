@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text.Json.Serialization;
 
 namespace CelesteRecHelper.Core.Models;
 
@@ -39,10 +40,14 @@ public sealed record CurrentLife
     public required long StartedAtTimestamp { get; init; }
     public required long PendingStartTimestamp { get; set; }
     public List<MediaReference> PendingMedia { get; init; } = [];
+    public List<Guid> PendingSegmentIds { get; init; } = [];
 }
 
 public sealed record LogicalSegment
 {
+    // Acquisition sequence is stable across undo and asynchronous worker callbacks; zero denotes a composite.
+    public int Sequence { get; set; }
+    public List<Guid> SourceSegmentIds { get; init; } = [];
     public Guid Id { get; init; } = Guid.NewGuid();
     public required Guid LifeId { get; init; }
     public required Guid ObsSessionId { get; init; }
@@ -96,6 +101,11 @@ public sealed record ReplaySaveRequest
     // Snapshot existing paths before the request; recovery must not adopt an older file.
     public List<string> ExistingFiles { get; init; } = [];
     public string? OutputPath { get; set; }
+    public bool Discarded { get; set; }
+    // Discarding a logical boundary never makes failed or unverified source footage safe to delete.
+    public bool PreserveSourceMedia { get; set; }
+    public string? PreviousFailureReason { get; set; }
+    public DateTimeOffset? RecoveredAtUtc { get; set; }
     public string? FailureReason { get; set; }
 }
 
@@ -113,8 +123,15 @@ public sealed record RouteManifest
     public DateTimeOffset UpdatedAtUtc { get; set; } = DateTimeOffset.UtcNow;
     public CurrentLife? CurrentLife { get; set; }
     public RecordingFailure? LastFailure { get; set; }
+    public RecordingFailure? LastStopFailure { get; set; }
     public List<ObsSession> ObsSessions { get; init; } = [];
     public List<LogicalSegment> Segments { get; init; } = [];
+    public List<LogicalSegment> RetainedSegments { get; init; } = [];
+    public int LastCaptureSequence { get; set; }
+    [JsonIgnore]
+    public IEnumerable<LogicalSegment> AllSegments => Segments.Concat(RetainedSegments);
+    [JsonIgnore]
+    public IEnumerable<LogicalSegment> CaptureSegments => AllSegments.Where(s => s.SourceSegmentIds.Count == 0);
     public List<MediaAsset> Media { get; init; } = [];
     public List<ReplaySaveRequest> SaveRequests { get; init; } = [];
     public List<LongSegmentHandoff> Handoffs { get; init; } = [];

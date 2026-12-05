@@ -1,5 +1,6 @@
 using CelesteRecHelper.Core.Models;
 using CelesteRecHelper.Core.Persistence;
+using CelesteRecHelper.Core.Recording;
 
 namespace CelesteRecHelper.Core.Tests;
 
@@ -221,5 +222,36 @@ public sealed class StartupRecoveryTests : IDisposable
         Assert.Equal(3, report.UnfinishedJobs.Count);
         Assert.DoesNotContain(report.UnfinishedJobs, s => s.State == BackgroundJobState.Succeeded);
         Assert.Equal(4, workspace.Store.EnumerateJobStatusPaths().Count());
+    }
+
+    [Fact]
+    public void PendingSaveForAnUndoneAcquisitionIsRecoveredWithoutRestoringItsLogicalEndpoint()
+    {
+        var route = workspace.NewRoute();
+        var machine = new SegmentStateMachine(route, route.ObsSessions[0].Id);
+        var segment = machine.OnEndKey(200, true).SaveCommand!.SegmentId;
+        var requestedAt = DateTimeOffset.UtcNow.AddSeconds(-1);
+        var request = new ReplaySaveRequest
+        {
+            ObsSessionId = machine.ObsSessionId, ExpectedDirectory = workspace.VideoDirectory,
+            RequestedAtTimestamp = 210, RequestedAtUtc = requestedAt, DeadlineUtc = DateTimeOffset.UtcNow.AddSeconds(10)
+        };
+        machine.BeginSave(request, [segment]);
+        Assert.Equal(UndoSegmentStatus.Undone, machine.OnUndo(220, true).Status);
+        var path = workspace.CreateVideo("undone-replay.mkv");
+        workspace.Store.Save(route);
+
+        var report = Recover();
+        var recovered = workspace.Store.Load(route.RouteId);
+
+        Assert.Equal(1, report.RecoveredSaves);
+        Assert.Equal(RouteStatus.Interrupted, recovered.Status);
+        Assert.Empty(recovered.Segments);
+        Assert.Null(recovered.CurrentLife);
+        var retained = Assert.Single(recovered.RetainedSegments);
+        Assert.Equal(segment, retained.Id);
+        Assert.Equal(SegmentStatus.Saved, retained.Status);
+        Assert.Equal(path, recovered.SaveRequests[0].OutputPath);
+        Assert.True(File.Exists(path));
     }
 }

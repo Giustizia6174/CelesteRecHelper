@@ -27,6 +27,8 @@ public sealed partial class SegmentStateMachine
             ?? throw new ArgumentException("The OBS session must belong to this route.", nameof(obsSessionId));
         if (route.CurrentLife is { } life && life.ObsSessionId != obsSessionId)
             throw new ArgumentException("The current life belongs to another OBS session.", nameof(obsSessionId));
+        route.LastCaptureSequence = Math.Max(route.LastCaptureSequence, route.CaptureSegments.Select(s => s.Sequence).DefaultIfEmpty().Max());
+        foreach (var source in route.CaptureSegments.Where(s => s.Sequence == 0)) source.Sequence = ++route.LastCaptureSequence;
         lastGameplayTimestamp = route.CurrentLife?.PendingStartTimestamp ?? 0;
     }
 
@@ -89,7 +91,7 @@ public sealed partial class SegmentStateMachine
         ValidateSaveRequest(request);
         if (segmentIds.Count == 0 || segmentIds.Distinct().Count() != segmentIds.Count)
             throw new ArgumentException("Select at least one distinct segment.", nameof(segmentIds));
-        var segments = segmentIds.Select(id => route.Segments.SingleOrDefault(s => s.Id == id)
+        var segments = segmentIds.Select(id => route.CaptureSegments.SingleOrDefault(s => s.Id == id)
             ?? throw new ArgumentException("A selected segment does not belong to this route.", nameof(segmentIds))).ToArray();
         if (segments.Any(s => s.ObsSessionId != session.Id || s.Status != SegmentStatus.Recorded ||
             s.SaveRequestId is not null || s.HandoffId is not null || s.EndTimestamp > request.RequestedAtTimestamp))
@@ -99,15 +101,23 @@ public sealed partial class SegmentStateMachine
     }
 
     /// <summary>Accept only the file-backed result validated by ObsCaptureSession, associated by the scheduler.</summary>
-    public bool OnSaveSucceeded(Guid requestId, SavedReplay replay)
+    public bool OnSaveSucceeded(Guid requestId, SavedReplay replay) => ApplySaveSucceeded(requestId, replay, false);
+
+    /// <summary>Settles the sole original request after timeout without shifting its capture clock.
+    /// The caller must hold the original event observation as correlation evidence.</summary>
+    public bool OnSaveRecovered(Guid requestId, SavedReplay replay) => ApplySaveSucceeded(requestId, replay, true);
+
+    private bool ApplySaveSucceeded(Guid requestId, SavedReplay replay, bool recovered)
     {
         ArgumentNullException.ThrowIfNull(replay);
         var request = GetRequest(requestId);
-        if (request.Status != SaveRequestStatus.Pending) return false;
+        if (request.Status != SaveRequestStatus.Pending && !(recovered && request.Status == SaveRequestStatus.Failed)) return false;
+        if (recovered && replay.RequestedAtTimestamp != request.RequestedAtTimestamp)
+            throw new ArgumentException("Recovery must use the original request clock.", nameof(replay));
         if (!Path.IsPathFullyQualified(replay.FilePath) || replay.FileSizeBytes <= 0 ||
             replay.RequestedAtTimestamp < request.RequestedAtTimestamp || replay.EventAtTimestamp < replay.RequestedAtTimestamp ||
             replay.RequestedAtUtc < request.RequestedAtUtc || replay.EventAtUtc < replay.RequestedAtUtc ||
-            replay.EventAtUtc > request.DeadlineUtc)
+            !recovered && replay.EventAtUtc > request.DeadlineUtc)
             throw new ArgumentException("The replay result has invalid file or request timing data.", nameof(replay));
         var path = Path.GetFullPath(replay.FilePath);
         var directory = Path.TrimEndingDirectorySeparator(Path.GetFullPath(request.ExpectedDirectory)) + Path.DirectorySeparatorChar;
@@ -122,10 +132,15 @@ public sealed partial class SegmentStateMachine
             SaveEventAtUtc = replay.EventAtUtc
         };
         route.Media.Add(media);
+        if (recovered)
+        {
+            request.PreviousFailureReason = request.FailureReason;
+            request.RecoveredAtUtc = DateTimeOffset.UtcNow;
+        }
         request.Status = SaveRequestStatus.Saved;
         request.OutputPath = path;
         request.FailureReason = null;
-        foreach (var segment in route.Segments.Where(s => s.SaveRequestId == request.Id))
+        foreach (var segment in route.CaptureSegments.Where(s => s.SaveRequestId == request.Id))
         {
             segment.Status = SegmentStatus.Saved;
             segment.FailureReason = null;
@@ -134,6 +149,7 @@ public sealed partial class SegmentStateMachine
                 MediaId = media.Id, StartTimestamp = segment.StartTimestamp, EndTimestamp = segment.EndTimestamp
             });
         }
+        RefreshCompositeSegments();
         return true;
     }
 
@@ -144,11 +160,26 @@ public sealed partial class SegmentStateMachine
         if (request.Status != SaveRequestStatus.Pending) return false;
         request.Status = SaveRequestStatus.Failed;
         request.FailureReason = reason;
-        foreach (var segment in route.Segments.Where(s => s.SaveRequestId == request.Id))
+        foreach (var segment in route.CaptureSegments.Where(s => s.SaveRequestId == request.Id))
         {
             segment.Status = SegmentStatus.SaveFailed;
             segment.FailureReason = reason;
         }
+        RefreshCompositeSegments();
+        return true;
+    }
+
+    /// <summary>Requeues a failed acquisition while retaining the previous request as history.
+    /// Coverage and output ownership must be checked by the caller before this transition.</summary>
+    public bool PrepareSaveRetry(Guid segmentId)
+    {
+        var segment = route.CaptureSegments.Single(s => s.Id == segmentId);
+        if (segment.Status != SegmentStatus.SaveFailed || segment.HandoffId is not null ||
+            segment.SaveRequestId is { } id && GetRequest(id).Status == SaveRequestStatus.Pending) return false;
+        segment.SaveRequestId = null;
+        segment.Status = SegmentStatus.Recorded;
+        segment.FailureReason = null;
+        RefreshCompositeSegments();
         return true;
     }
 
@@ -162,12 +193,12 @@ public sealed partial class SegmentStateMachine
         var source = route.Media.SingleOrDefault(media => media.SaveRequestId == request.Id &&
             PathComparer.Equals(Path.GetFullPath(media.FilePath), Path.GetFullPath(request.OutputPath)))
             ?? throw new InvalidOperationException("The saved replay source is missing from the manifest.");
-        var segments = route.Segments.Where(segment => segment.SaveRequestId == request.Id &&
+        var segments = route.CaptureSegments.Where(segment => segment.SaveRequestId == request.Id &&
                 segment.Status == SegmentStatus.Saved && segment.HandoffId is null && segment.SliceStatus != SegmentSliceStatus.Succeeded)
             .Select(segment => new SegmentCutItem
             {
                 SegmentId = segment.Id,
-                Sequence = route.Segments.IndexOf(segment) + 1,
+                Sequence = segment.Sequence,
                 StartTimestamp = segment.StartTimestamp,
                 EndTimestamp = segment.EndTimestamp
             }).ToList();
@@ -188,12 +219,13 @@ public sealed partial class SegmentStateMachine
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(reason);
         var request = GetRequest(requestId);
-        foreach (var segment in route.Segments.Where(segment => segment.SaveRequestId == request.Id &&
+        foreach (var segment in route.CaptureSegments.Where(segment => segment.SaveRequestId == request.Id &&
             segment.Status == SegmentStatus.Saved && segment.SliceStatus != SegmentSliceStatus.Succeeded))
         {
             segment.SliceStatus = SegmentSliceStatus.Failed;
             segment.SliceFailureReason = reason;
         }
+        RefreshCompositeSegments();
     }
 
     /// <summary>Applies only verified worker outputs. The caller deletes SourcePathToDelete after persisting this state.</summary>
@@ -213,7 +245,7 @@ public sealed partial class SegmentStateMachine
             !PathComparer.Equals(Path.GetFullPath(source.FilePath), Path.GetFullPath(result.SourcePath)))
             throw new ArgumentException("The cut source path does not match the registered media.", nameof(result));
 
-        var expected = route.Segments.Where(segment => segment.SaveRequestId == request.Id &&
+        var expected = route.CaptureSegments.Where(segment => segment.SaveRequestId == request.Id &&
             segment.SliceStatus != SegmentSliceStatus.Succeeded).Select(segment => segment.Id).ToHashSet();
         if (result.Segments.Select(item => item.SegmentId).Distinct().Count() != result.Segments.Count ||
             !expected.IsSubsetOf(result.Segments.Select(item => item.SegmentId)))
@@ -221,9 +253,9 @@ public sealed partial class SegmentStateMachine
         // Validate the whole batch before changing any references.
         foreach (var item in result.Segments)
         {
-            var segment = route.Segments.SingleOrDefault(candidate => candidate.Id == item.SegmentId);
+            var segment = route.CaptureSegments.SingleOrDefault(candidate => candidate.Id == item.SegmentId);
             if (segment is null || segment.SaveRequestId != request.Id || segment.ObsSessionId != session.Id ||
-                item.Sequence != route.Segments.IndexOf(segment) + 1)
+                item.Sequence != segment.Sequence)
                 throw new ArgumentException("The cut result contains a segment from another request.", nameof(result));
             if (segment.SliceStatus == SegmentSliceStatus.Succeeded || !item.Succeeded) continue;
             if (string.IsNullOrWhiteSpace(item.FilePath) || !Path.IsPathFullyQualified(item.FilePath) ||
@@ -237,7 +269,7 @@ public sealed partial class SegmentStateMachine
         }
         foreach (var item in result.Segments)
         {
-            var segment = route.Segments.Single(candidate => candidate.Id == item.SegmentId);
+            var segment = route.CaptureSegments.Single(candidate => candidate.Id == item.SegmentId);
             if (segment.SliceStatus == SegmentSliceStatus.Succeeded) continue;
             if (!item.Succeeded)
             {
@@ -269,9 +301,10 @@ public sealed partial class SegmentStateMachine
             segment.SliceFailureReason = null;
         }
 
-        var sourceStillReferenced = route.Segments.Any(segment => segment.Media.Any(reference => reference.MediaId == source.Id)) ||
+        RefreshCompositeSegments();
+        var sourceStillReferenced = route.AllSegments.Any(segment => segment.Media.Any(reference => reference.MediaId == source.Id)) ||
             route.CurrentLife?.PendingMedia.Any(reference => reference.MediaId == source.Id) == true;
-        var sourceSegments = route.Segments.Where(segment => segment.SaveRequestId == request.Id).ToArray();
+        var sourceSegments = route.CaptureSegments.Where(segment => segment.SaveRequestId == request.Id).ToArray();
         var allSourceSegmentsCut = sourceSegments.Length > 0 && sourceSegments.All(segment =>
             segment.SliceStatus == SegmentSliceStatus.Succeeded);
         return !sourceStillReferenced && allSourceSegmentsCut
@@ -281,7 +314,7 @@ public sealed partial class SegmentStateMachine
 
     public void RemoveMedia(Guid mediaId)
     {
-        if (route.Segments.Any(segment => segment.Media.Any(reference => reference.MediaId == mediaId)) ||
+        if (route.AllSegments.Any(segment => segment.Media.Any(reference => reference.MediaId == mediaId)) ||
             route.CurrentLife?.PendingMedia.Any(reference => reference.MediaId == mediaId) == true)
             throw new InvalidOperationException("Cannot remove media that is still referenced by the route.");
         route.Media.RemoveAll(media => media.Id == mediaId);
@@ -295,20 +328,39 @@ public sealed partial class SegmentStateMachine
     private EndSegmentResult RecordEnd(long timestamp)
     {
         if (route.CurrentLife is not { } life) return new(EndSegmentStatus.NoActiveLife);
-        if (timestamp == life.PendingStartTimestamp) return new(EndSegmentStatus.EmptyInterval);
-        var segment = new LogicalSegment
+        var captureStart = PendingCaptureStartTimestamp;
+        if (timestamp == captureStart) return new(EndSegmentStatus.EmptyInterval);
+        var capture = new LogicalSegment
         {
-            LifeId = life.Id, ObsSessionId = session.Id, StartTimestamp = life.PendingStartTimestamp, EndTimestamp = timestamp
+            Sequence = ++route.LastCaptureSequence, LifeId = life.Id, ObsSessionId = session.Id,
+            StartTimestamp = captureStart, EndTimestamp = timestamp
         };
         if (ActiveHandoff is { SegmentId: null } handoff && handoff.LifeId == life.Id &&
-            handoff.StartTimestamp == segment.StartTimestamp)
+            handoff.StartTimestamp == capture.StartTimestamp)
         {
-            handoff.SegmentId = segment.Id;
+            handoff.SegmentId = capture.Id;
             handoff.EndTimestamp = timestamp;
-            segment.HandoffId = handoff.Id;
+            capture.HandoffId = handoff.Id;
+        }
+        LogicalSegment segment;
+        if (life.PendingSegmentIds.Count == 0)
+        {
+            segment = capture;
+        }
+        else
+        {
+            route.RetainedSegments.Add(capture);
+            segment = new LogicalSegment
+            {
+                LifeId = life.Id, ObsSessionId = session.Id, StartTimestamp = life.PendingStartTimestamp,
+                EndTimestamp = timestamp, SourceSegmentIds = [.. life.PendingSegmentIds, capture.Id]
+            };
         }
         route.Segments.Add(segment);
+        life.PendingSegmentIds.Clear();
+        life.PendingMedia.Clear();
         life.PendingStartTimestamp = timestamp;
+        RefreshCompositeSegments();
         return new(EndSegmentStatus.Recorded, new ReplaySaveCommand(segment.Id, session.Id));
     }
 

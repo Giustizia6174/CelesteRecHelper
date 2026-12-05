@@ -1,4 +1,5 @@
 using System.Net.WebSockets;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
@@ -66,8 +67,14 @@ internal sealed class ObsTestServer : IAsyncDisposable
         using var json = JsonDocument.Parse(stream.ToArray());
         return json.RootElement.GetProperty("d").Clone();
     }
-    public static Task Send(WebSocket socket, object value, CancellationToken ct) =>
-        socket.SendAsync(JsonSerializer.SerializeToUtf8Bytes(value), WebSocketMessageType.Text, true, ct);
+    private static readonly ConditionalWeakTable<WebSocket, SemaphoreSlim> sendLocks = new();
+    public static async Task Send(WebSocket socket, object value, CancellationToken ct)
+    {
+        var gate = sendLocks.GetValue(socket, _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(ct);
+        try { await socket.SendAsync(JsonSerializer.SerializeToUtf8Bytes(value), WebSocketMessageType.Text, true, ct); }
+        finally { gate.Release(); }
+    }
     public static Task Reply(WebSocket socket, JsonElement request, object? result, CancellationToken ct, bool success = true, int errorCode = 500) =>
         Send(socket, new { op = 7, d = new { requestType = request.GetProperty("requestType").GetString(),
             requestId = request.GetProperty("requestId").GetString(), requestStatus = new { result = success, code = success ? 100 : errorCode, comment = "test error" },

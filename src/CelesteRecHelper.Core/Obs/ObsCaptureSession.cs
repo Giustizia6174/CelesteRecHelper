@@ -4,6 +4,9 @@ using CelesteRecHelper.Core.Persistence;
 
 namespace CelesteRecHelper.Core.Obs;
 
+public sealed record ObsReplayRecovery(bool ReplayActive, bool RecordingActive, bool OwnershipVerified,
+    bool SaveUncertain, SavedReplay? CompletedReplay = null);
+
 public sealed record SavedReplay(string FilePath, long RequestedAtTimestamp, long EventAtTimestamp,
     DateTimeOffset RequestedAtUtc, DateTimeOffset EventAtUtc, long FileSizeBytes);
 
@@ -14,8 +17,38 @@ public sealed class ObsCaptureSession(ObsApi api, ManifestStore store)
     private bool owned;
     private Guid connectionId;
     private bool saveUncertain;
+    private volatile bool ownershipInvalidated;
+    private volatile bool stopping;
     private string? outputDirectory;
-    public bool OwnsReplayBuffer => owned;
+    private ReplayConfiguration? replayConfiguration;
+    private PendingReplay? pendingReplay;
+    public double ReplayCoverageSeconds { get; private set; }
+    public bool SaveUncertain => saveUncertain;
+
+    private sealed class PendingReplay
+    {
+        public required long Requested { get; init; }
+        public required DateTimeOffset RequestedUtc { get; init; }
+        public required TaskCompletionSource<ObsEvent> Completion { get; init; }
+        public required Action<ObsEvent> OnEvent { get; init; }
+    }
+
+    private void ClearPendingReplay()
+    {
+        if (pendingReplay is { } pending) api.Client.EventReceived -= pending.OnEvent;
+        pendingReplay = null;
+    }
+    public bool OwnsReplayBuffer => owned && !ownershipInvalidated && api.Client.ConnectionId == connectionId;
+
+    private void OnOutputEvent(ObsEvent message)
+    {
+        if (!owned) return;
+        if (message.Type is "CurrentProfileChanging" or "CurrentProfileChanged" ||
+            !stopping && message.Type == "ReplayBufferStateChanged" &&
+            message.Data.TryGetProperty("outputState", out var state) &&
+            state.GetString() is "OBS_WEBSOCKET_OUTPUT_STOPPING" or "OBS_WEBSOCKET_OUTPUT_STOPPED")
+            ownershipInvalidated = true;
+    }
     public double? MeasuredBitsPerSecond { get; private set; }
 
     public async Task<string?> RestoreDirectoryAsync(string endpoint, CancellationToken ct = default)
@@ -85,9 +118,16 @@ public sealed class ObsCaptureSession(ObsApi api, ManifestStore store)
             if (api.Client.ConnectionId != startingConnection)
                 throw new ObsTransportException("OBS reconnected during replay startup; verify output ownership before continuing.");
             owned = true;
+            ownershipInvalidated = false;
             connectionId = startingConnection;
+            api.Client.EventReceived -= OnOutputEvent;
+            api.Client.EventReceived += OnOutputEvent;
             saveUncertain = false;
-            return await new ObsInspector(api).InspectAsync(ct: ct).ConfigureAwait(false);
+            ClearPendingReplay();
+            var started = await new ObsInspector(api).InspectAsync(ct: ct).ConfigureAwait(false);
+            replayConfiguration = started.Configuration;
+            ReplayCoverageSeconds = started.Capacity.Seconds;
+            return started;
         }
         finally { operation.Release(); }
     }
@@ -110,17 +150,22 @@ public sealed class ObsCaptureSession(ObsApi api, ManifestStore store)
         await operation.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            if (!owned || saveUncertain || outputDirectory is null)
+            if (!owned || outputDirectory is null)
                 throw new InvalidOperationException("Start a fresh owned replay session before saving.");
-            if (api.Client.ConnectionId != connectionId)
-                throw new ObsTransportException("OBS reconnected; start a fresh replay session after checking its output state.");
+            if (ownershipInvalidated || api.Client.ConnectionId != connectionId)
+                throw new ObsTransportException("OBS output ownership changed; start a fresh replay session after checking its output state.");
+            if (saveUncertain)
+                throw new InvalidOperationException("Resolve the original replay save before sending another request.");
             var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
             var existing = ReplayOutputFiles.EnumerateTopLevel(outputDirectory).ToHashSet(comparer);
             var completion = new TaskCompletionSource<ObsEvent>(TaskCreationOptions.RunContinuationsAsynchronously);
             var requested = Stopwatch.GetTimestamp();
             var utc = DateTimeOffset.UtcNow;
+            var sendingConnection = connectionId;
             void OnEvent(ObsEvent message)
             {
+                // Keep this sole request observer after timeout, but never adopt events after reconnect.
+                if (ownershipInvalidated || api.Client.ConnectionId != sendingConnection) return;
                 if (message.Type != "ReplayBufferSaved" || message.Timestamp < requested) return;
                 var value = message.Data.GetProperty("savedReplayPath").GetString();
                 if (string.IsNullOrWhiteSpace(value) || !Path.IsPathFullyQualified(value)) return;
@@ -134,11 +179,18 @@ public sealed class ObsCaptureSession(ObsApi api, ManifestStore store)
                 if (state != ObsConnectionState.Connected)
                     completion.TrySetException(new ObsTransportException("OBS disconnected while a replay save was in flight."));
             }
+            ClearPendingReplay();
+            pendingReplay = new PendingReplay
+            {
+                Requested = requested, RequestedUtc = utc, Completion = completion, OnEvent = OnEvent
+            };
             api.Client.EventReceived += OnEvent;
             api.Client.StateChanged += OnState;
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
             var duration = timeout ?? TimeSpan.FromSeconds(10);
             deadline.CancelAfter(duration);
+            var dispatched = false;
+            var settled = false;
             try
             {
                 if (beforeSend is not null)
@@ -152,19 +204,51 @@ public sealed class ObsCaptureSession(ObsApi api, ManifestStore store)
                 deadline.Token.ThrowIfCancellationRequested();
                 if (api.Client.ConnectionId != connectionId)
                     throw new ObsTransportException("OBS reconnected before the replay request was dispatched.");
+                dispatched = true;
                 await api.SaveReplayBufferAsync(deadline.Token).ConfigureAwait(false);
                 var message = await completion.Task.WaitAsync(deadline.Token).ConfigureAwait(false);
                 var path = Path.GetFullPath(message.Data.GetProperty("savedReplayPath").GetString()!);
                 while (!File.Exists(path) || new FileInfo(path).Length == 0)
                     await Task.Delay(50, deadline.Token).ConfigureAwait(false);
+                settled = true;
                 return new SavedReplay(path, requested, message.Timestamp, utc, message.ReceivedAtUtc, new FileInfo(path).Length);
             }
-            catch { saveUncertain = true; throw; }
+            catch (ObsRequestException) { settled = true; throw; } // A negative RPC response is definite: no save was accepted.
+            catch { saveUncertain = dispatched; throw; }
             finally
             {
-                api.Client.EventReceived -= OnEvent;
+                if (settled || !dispatched) ClearPendingReplay();
                 api.Client.StateChanged -= OnState;
             }
+        }
+        finally { operation.Release(); }
+    }
+
+    /// <summary>Queries only. The original event observer is the completion evidence; last-path queries
+    /// cannot correlate a save and must never authorize a retry or claim an output after reconnect.</summary>
+    public async Task<ObsReplayRecovery> InspectRecoveryAsync(CancellationToken ct = default)
+    {
+        await operation.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var recordingActive = (await api.GetRecordStatusAsync(ct).ConfigureAwait(false)).GetProperty("outputActive").GetBoolean();
+            var replayActive = (await api.GetReplayBufferStatusAsync(ct).ConfigureAwait(false)).GetProperty("outputActive").GetBoolean();
+            var verified = OwnsReplayBuffer && api.Client.State == ObsConnectionState.Connected && api.Client.ConnectionId == connectionId;
+            SavedReplay? replay = null;
+            if (pendingReplay is { } pending && pending.Completion.Task.IsCompletedSuccessfully)
+            {
+                var message = pending.Completion.Task.Result;
+                var path = Path.GetFullPath(message.Data.GetProperty("savedReplayPath").GetString()!);
+                if (File.Exists(path) && new FileInfo(path).Length > 0)
+                {
+                    replay = new SavedReplay(path, pending.Requested, message.Timestamp, pending.RequestedUtc,
+                        message.ReceivedAtUtc, new FileInfo(path).Length);
+                    ClearPendingReplay();
+                    saveUncertain = false;
+                }
+            }
+            if (!replayActive) owned = false;
+            return new ObsReplayRecovery(replayActive, recordingActive, verified, saveUncertain, replay);
         }
         finally { operation.Release(); }
     }
@@ -172,7 +256,16 @@ public sealed class ObsCaptureSession(ObsApi api, ManifestStore store)
     public void ObserveProbe(SavedReplay replay, double durationSeconds)
     {
         if (durationSeconds <= 0 || !double.IsFinite(durationSeconds)) throw new ArgumentOutOfRangeException(nameof(durationSeconds));
-        MeasuredBitsPerSecond = replay.FileSizeBytes * 8.0 / durationSeconds;
+        ObserveBitrate(replay.FileSizeBytes * 8.0 / durationSeconds);
+    }
+
+    public void ObserveBitrate(double bitsPerSecond)
+    {
+        if (!double.IsFinite(bitsPerSecond) || bitsPerSecond <= 0)
+            throw new ArgumentOutOfRangeException(nameof(bitsPerSecond));
+        MeasuredBitsPerSecond = Math.Max(MeasuredBitsPerSecond ?? 0, bitsPerSecond);
+        if (replayConfiguration is { } configuration)
+            ReplayCoverageSeconds = ReplayCapacityEstimator.Estimate(configuration, MeasuredBitsPerSecond).Seconds;
     }
 
     public async Task StopAsync(string endpoint, CancellationToken ct = default)
@@ -182,18 +275,26 @@ public sealed class ObsCaptureSession(ObsApi api, ManifestStore store)
         {
             if (owned)
             {
-                if (api.Client.ConnectionId != connectionId)
+                var active = (await api.GetReplayBufferStatusAsync(ct).ConfigureAwait(false)).GetProperty("outputActive").GetBoolean();
+                if (active && !OwnsReplayBuffer)
                     throw new ObsTransportException("OBS reconnected; replay ownership needs manual verification before stopping outputs.");
-                await api.StopReplayBufferAsync(ct).ConfigureAwait(false);
+                if (active)
+                {
+                    stopping = true;
+                    try { await api.StopReplayBufferAsync(ct).ConfigureAwait(false); }
+                    catch { stopping = false; throw; }
+                }
                 using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 deadline.CancelAfter(TimeSpan.FromSeconds(10));
                 while ((await api.GetReplayBufferStatusAsync(deadline.Token).ConfigureAwait(false)).GetProperty("outputActive").GetBoolean())
                     await Task.Delay(100, deadline.Token).ConfigureAwait(false);
                 owned = false;
+                stopping = false;
+                api.Client.EventReceived -= OnOutputEvent;
             }
             var warning = await RestoreDirectoryAsync(endpoint, ct).ConfigureAwait(false);
             if (warning is not null) throw new InvalidOperationException(warning);
         }
-        finally { operation.Release(); }
+        finally { stopping = false; operation.Release(); }
     }
 }

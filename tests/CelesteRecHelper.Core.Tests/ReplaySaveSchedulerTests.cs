@@ -383,9 +383,9 @@ public sealed partial class ReplaySaveSchedulerTests : IDisposable
 
     private async Task<Rig> StartAsync(Action<RouteManifest>? persist = null, TimeSpan? timeout = null,
         Func<SegmentCutRequest, CancellationToken, Task<SegmentCutResult>>? cut = null, double? handoffSeconds = null,
-        ReplayConfiguration? replayConfiguration = null)
+        ReplayConfiguration? replayConfiguration = null, string replayQuality = "Stream")
     {
-        var output = new Outputs(workspace);
+        var output = new Outputs(workspace) { ReplayQuality = replayQuality };
         var server = await ObsTestServer.StartAsync(output.RunAsync);
         var client = new ObsWebSocketClient(server.Endpoint);
         await client.ConnectAsync();
@@ -415,6 +415,8 @@ public sealed partial class ReplaySaveSchedulerTests : IDisposable
             catch (IOException) when (Scheduler.Failure is not null) { }
             finally
             {
+                Output.SaveReplyRelease.TrySetResult();
+                Output.RecordStatusRelease.TrySetResult();
                 if (Capture.OwnsReplayBuffer) await Capture.StopAsync(Server.Endpoint.AbsoluteUri);
                 await Client.DisposeAsync();
                 await Server.DisposeAsync();
@@ -443,15 +445,75 @@ public sealed partial class ReplaySaveSchedulerTests : IDisposable
         public Guid RouteId { get; set; }
         public bool EmitSaveEvents { get; set; } = true;
         public bool RejectSave { get; set; }
+        public bool HoldSaveReply { get; set; }
+        public TaskCompletionSource SaveReplyRelease { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public bool RejectReplayStop { get; set; }
+        public bool HoldRecordStatus { get; set; }
+        public TaskCompletionSource RecordStatusRelease { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly Channel<bool> heldRecordQueries = Channel.CreateUnbounded<bool>();
+        public async Task WaitForHeldRecordStatusAsync() =>
+            await heldRecordQueries.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        public string CurrentProfile { get; set; } = "Test";
+        public string ReplayQuality { get; set; } = "Stream";
+        private WebSocket? activeSocket;
+        private readonly Channel<string> publishedSaves = Channel.CreateUnbounded<string>();
+        public async Task<string> NextPublishedSaveAsync() =>
+            await publishedSaves.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        public async Task EmitAsync(string name, object data) =>
+            await ObsTestServer.Event(activeSocket!, name, data, CancellationToken.None);
+        public async Task ChangeReplayStateAsync(bool active)
+        {
+            ReplayActive = active;
+            await EmitAsync("ReplayBufferStateChanged", new { outputActive = active,
+                outputState = active ? "OBS_WEBSOCKET_OUTPUT_STARTED" : "OBS_WEBSOCKET_OUTPUT_STOPPED" });
+        }
+        public void Disconnect() => activeSocket!.Abort();
         public bool ReplayActive { get; private set; }
+        public string? LastReplayPath { get; private set; }
         public ConcurrentQueue<string> Commands { get; } = new();
         public ConcurrentQueue<RouteManifest> StopSnapshots { get; } = new();
         public void ReleaseSave() => releases.Writer.TryWrite(true);
         public async Task<RouteManifest> NextSaveAsync() =>
             await saves.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
 
-        public async Task RunAsync(WebSocket socket, int _, CancellationToken ct)
+        private async Task ReplySaveAsync(WebSocket socket, System.Text.Json.JsonElement request, int index, bool rejected, CancellationToken ct)
         {
+            try
+            {
+                if (HoldSaveReply) await SaveReplyRelease.Task.WaitAsync(ct);
+                await ObsTestServer.Reply(socket, request, new { }, ct, success: !rejected);
+                if (EmitSaveEvents && !rejected) _ = PublishSaveAsync(socket, index, ct);
+            }
+            catch (Exception e) when (e is OperationCanceledException or WebSocketException or IOException) { }
+        }
+
+        private async Task ReplyHeldRecordStatusAsync(WebSocket socket, System.Text.Json.JsonElement request, CancellationToken ct)
+        {
+            try
+            {
+                await RecordStatusRelease.Task.WaitAsync(ct);
+                await ObsTestServer.Reply(socket, request, new { outputActive = RecordingActive }, ct);
+            }
+            catch (Exception e) when (e is OperationCanceledException or WebSocketException or IOException) { }
+        }
+
+        private async Task PublishSaveAsync(WebSocket socket, int index, CancellationToken ct)
+        {
+            try
+            {
+                await releases.Reader.ReadAsync(ct);
+                var path = Path.Combine(workspace.VideoDirectory, $"save-{index}.mkv");
+                await File.WriteAllBytesAsync(path, [1, 2, 3], ct);
+                LastReplayPath = path;
+                await ObsTestServer.Event(socket, "ReplayBufferSaved", new { savedReplayPath = path }, ct);
+                publishedSaves.Writer.TryWrite(path);
+            }
+            catch (Exception e) when (e is OperationCanceledException or WebSocketException or IOException) { }
+        }
+
+        public async Task RunAsync(WebSocket socket, int connectionIndex, CancellationToken ct)
+        {
+            activeSocket = socket;
             while (true)
             {
                 var request = await ObsTestServer.Receive(socket, ct);
@@ -461,17 +523,26 @@ public sealed partial class ReplaySaveSchedulerTests : IDisposable
                 switch (type)
                 {
                     case "GetVersion": result = new { obsVersion = "32.2.2", obsWebSocketVersion = "5.7.4" }; break;
-                    case "GetProfileList": result = new { currentProfileName = "Test" }; break;
-                    case "GetRecordStatus": result = new { outputActive = RecordingActive }; break;
+                    case "GetProfileList": result = new { currentProfileName = CurrentProfile }; break;
+                    case "GetRecordStatus":
+                        if (HoldRecordStatus)
+                        {
+                            heldRecordQueries.Writer.TryWrite(true);
+                            _ = ReplyHeldRecordStatusAsync(socket, request, ct);
+                            continue;
+                        }
+                        result = new { outputActive = RecordingActive };
+                        break;
                     case "GetReplayBufferStatus": result = new { outputActive = ReplayActive }; break;
                     case "GetRecordDirectory": result = new { recordDirectory = workspace.VideoDirectory }; break;
+                    case "GetLastReplayBufferReplay": result = new { savedReplayPath = LastReplayPath }; break;
                     case "GetOutputList": result = new { outputs = Array.Empty<object>() }; break;
                     case "GetProfileParameter":
                         var name = request.GetProperty("requestData").GetProperty("parameterName").GetString();
                         var value = name switch
                         {
                             "Mode" => "Simple", "RecRB" => "true", "RecRBTime" => "300", "RecRBSize" => "512",
-                            "RecEncoder" => "x264", "RecQuality" => "Stream", _ => ""
+                            "RecEncoder" => "x264", "RecQuality" => ReplayQuality, _ => ""
                         };
                         result = new { parameterValue = value, defaultParameterValue = (string?)null };
                         break;
@@ -502,24 +573,58 @@ public sealed partial class ReplaySaveSchedulerTests : IDisposable
                         break;
                     case "StartReplayBuffer": ReplayActive = true; break;
                     case "StopReplayBuffer":
+                        if (RejectReplayStop)
+                        {
+                            await ObsTestServer.Reply(socket, request, null, ct, success: false, errorCode: 701);
+                            continue;
+                        }
                         StopSnapshots.Enqueue(workspace.Store.Load(RouteId));
                         ReplayActive = false;
                         break;
                     case "SaveReplayBuffer":
                         var index = ++number;
                         saves.Writer.TryWrite(workspace.Store.Load(RouteId));
-                        await ObsTestServer.Reply(socket, request, new { }, ct, success: !RejectSave);
-                        if (EmitSaveEvents && !RejectSave)
-                        {
-                            await releases.Reader.ReadAsync(ct);
-                            var path = Path.Combine(workspace.VideoDirectory, $"save-{index}.mkv");
-                            await File.WriteAllBytesAsync(path, [1, 2, 3], ct);
-                            await ObsTestServer.Event(socket, "ReplayBufferSaved", new { savedReplayPath = path }, ct);
-                        }
+                        // Replies and output completion can be independently controlled without blocking queries.
+                        _ = ReplySaveAsync(socket, request, index, RejectSave, ct);
                         continue;
                 }
                 await ObsTestServer.Reply(socket, request, result, ct);
             }
         }
+    }
+
+    [Fact]
+    public async Task SaveCallbackStillUpdatesAnAcquisitionAfterItsEndPointWasUndone()
+    {
+        await using var rig = await StartAsync();
+        var start = Now;
+        await rig.Scheduler.OnGameplayStableAsync(start);
+        await rig.Scheduler.OnEndKeyAsync(start + 1000, true);
+        var pending = await rig.Output.NextSaveAsync();
+        var captureId = Assert.Single(pending.Segments).Id;
+
+        var undone = await rig.Scheduler.OnUndoAsync(start + 2000, true);
+        Assert.Equal(UndoSegmentStatus.Undone, undone.Status);
+        var durableUndo = workspace.Store.Load(rig.Route.RouteId);
+        Assert.Empty(durableUndo.Segments);
+        Assert.Equal(captureId, Assert.Single(durableUndo.RetainedSegments).Id);
+        Assert.Equal([captureId], durableUndo.CurrentLife!.PendingSegmentIds);
+
+        rig.Output.ReleaseSave();
+        await rig.Scheduler.WhenIdleAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        var savedRetained = workspace.Store.Load(rig.Route.RouteId);
+        Assert.Equal(SegmentStatus.Saved, Assert.Single(savedRetained.RetainedSegments).Status);
+        Assert.Equal(SaveRequestStatus.Saved, Assert.Single(savedRetained.SaveRequests).Status);
+
+        await rig.Scheduler.OnEndKeyAsync(start + 3000, true);
+        var composite = Assert.Single(rig.Route.Segments);
+        Assert.Equal((start, start + 3000), (composite.StartTimestamp, composite.EndTimestamp));
+        Assert.Equal(captureId, composite.SourceSegmentIds[0]);
+        Assert.Equal(2, composite.SourceSegmentIds.Count);
+        var nextSave = await rig.Output.NextSaveAsync();
+        Assert.Equal(2, nextSave.SaveRequests.Count);
+        Assert.NotEqual(captureId, Assert.Single(nextSave.CaptureSegments, segment => segment.SaveRequestId == nextSave.SaveRequests[1].Id).Id);
+        rig.Output.ReleaseSave();
+        await rig.Scheduler.WhenIdleAsync().WaitAsync(TimeSpan.FromSeconds(5));
     }
 }

@@ -1,6 +1,7 @@
 namespace CelesteRecHelper.Core.Recording;
 
 public sealed record GameplayFrameActions(bool StartLife, bool ConfirmEnd, bool EndIgnored);
+public sealed record UndoFrameActions(bool Undo, bool UndoIgnored);
 
 /// <summary>Filters game input and completion timing for one route; independent of Everest and disk I/O.</summary>
 public sealed class GameplayEventGate
@@ -12,6 +13,7 @@ public sealed class GameplayEventGate
     private long? lastEnd;
     private long? completionDue;
     private bool wasPressed;
+    private bool undoWasPressed;
     public bool HasLife { get; private set; }
     public bool Completing => completionDue is not null;
     public bool Closed { get; private set; }
@@ -36,6 +38,15 @@ public sealed class GameplayEventGate
             (lastEnd is null || timestamp - lastEnd.Value >= debounceTicks);
         if (confirm) lastEnd = timestamp;
         return new(start, confirm, edge && !confirm);
+    }
+
+    public UndoFrameActions ObserveUndo(bool gameplayStable, bool undoPressed)
+    {
+        var edge = undoPressed && !undoWasPressed;
+        undoWasPressed = undoPressed;
+        if (!edge) return new(false, false);
+        if (Closed || Completing || !gameplayStable || !HasLife) return new(false, true);
+        return new(true, false);
     }
 
     public bool OnDeath()

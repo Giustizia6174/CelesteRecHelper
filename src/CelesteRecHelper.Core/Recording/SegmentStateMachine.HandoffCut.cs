@@ -11,7 +11,7 @@ public sealed partial class SegmentStateMachine
         if (handoff.Status != HandoffStatus.Captured || request.Status != SaveRequestStatus.Saved ||
             handoff.Recording is null || handoff.SegmentId is null)
             throw new InvalidOperationException("Both handoff sources must be finalized before cutting.");
-        var segment = route.Segments.Single(s => s.Id == handoff.SegmentId);
+        var segment = route.CaptureSegments.Single(s => s.Id == handoff.SegmentId);
         var replay = route.Media.SingleOrDefault(m => m.Id == handoff.ReplayMediaId);
         var recording = route.Media.SingleOrDefault(m => m.Id == handoff.RecordingMediaId);
         if (segment.Status != SegmentStatus.Saved || segment.SliceStatus == SegmentSliceStatus.Succeeded ||
@@ -31,7 +31,7 @@ public sealed partial class SegmentStateMachine
             },
             Segments = [new SegmentCutItem
             {
-                SegmentId = segment.Id, Sequence = route.Segments.IndexOf(segment) + 1,
+                SegmentId = segment.Id, Sequence = segment.Sequence,
                 StartTimestamp = segment.StartTimestamp, EndTimestamp = segment.EndTimestamp
             }]
         };
@@ -40,7 +40,7 @@ public sealed partial class SegmentStateMachine
     private SegmentCutApplyResult ApplyHandoffCutResult(SegmentCutResult result)
     {
         var input = CreateHandoffCutRequest(result.SaveRequestId);
-        var segment = route.Segments.Single(s => s.Id == input.Segments[0].SegmentId);
+        var segment = route.CaptureSegments.Single(s => s.Id == input.Segments[0].SegmentId);
         if (result.RouteId != route.RouteId || result.ObsSessionId != session.Id ||
             result.SourceMediaId != input.SourceMediaId || result.RecordingMediaId != input.Recording!.MediaId ||
             !PathComparer.Equals(Path.GetFullPath(result.SourcePath), Path.GetFullPath(input.SourcePath)) ||
@@ -102,6 +102,7 @@ public sealed partial class SegmentStateMachine
         segment.SliceStatus = SegmentSliceStatus.Succeeded;
         segment.SliceFailureReason = null;
         route.Handoffs.Single(h => h.SaveRequestId == result.SaveRequestId).Seam = result.Seam;
+        RefreshCompositeSegments();
         return new SegmentCutApplyResult(null, null);
     }
 }

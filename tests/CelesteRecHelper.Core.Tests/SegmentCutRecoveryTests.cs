@@ -171,4 +171,36 @@ public sealed class SegmentCutRecoveryTests : IDisposable
         workspace.Store.Save(route);
         return (route, source);
     }
+
+    [Fact]
+    public async Task CutRecoveryProcessesRetainedUndoSourcesAndKeepsTheClipReferencedByThePendingLife()
+    {
+        var (route, source) = SavedRoute();
+        var capture = route.Segments[0];
+        route.Segments.Clear();
+        capture.Sequence = 1;
+        route.LastCaptureSequence = 1;
+        route.RetainedSegments.Add(capture);
+        route.CurrentLife = new CurrentLife
+        {
+            Id = capture.LifeId, ObsSessionId = capture.ObsSessionId, StartedAtTimestamp = capture.StartTimestamp,
+            PendingStartTimestamp = capture.StartTimestamp, PendingSegmentIds = [capture.Id],
+            PendingMedia = [.. capture.Media]
+        };
+        workspace.Store.Save(route);
+
+        var report = await new SegmentCutRecovery(workspace.Store).RecoverAsync((request, _) =>
+            Task.FromResult(SegmentCutTests.Success(request, workspace.CreateVideo("retained-clip.mkv"))));
+
+        Assert.Equal(1, report.SucceededSegments);
+        Assert.Equal(1, report.RemovedReplays);
+        Assert.False(File.Exists(source));
+        var durable = workspace.Store.Load(route.RouteId);
+        var retained = Assert.Single(durable.RetainedSegments);
+        var clip = Assert.Single(durable.Media);
+        Assert.Equal(MediaKind.SegmentClip, clip.Kind);
+        Assert.Equal(clip.Id, Assert.Single(retained.Media).MediaId);
+        Assert.Equal(clip.Id, Assert.Single(durable.CurrentLife!.PendingMedia).MediaId);
+        Assert.Equal([retained.Id], durable.CurrentLife.PendingSegmentIds);
+    }
 }

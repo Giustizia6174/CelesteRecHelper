@@ -409,4 +409,46 @@ public sealed class SegmentStateMachineTests : IDisposable
         Assert.Equal(SegmentStatus.SaveFailed, recovered.Segments[1].Status);
         Assert.Empty(recovered.Segments[1].Media);
     }
+
+    [Fact]
+    public void UndoRetractsCurrentLifeBoundaryAndNextEndBuildsOneCompositeFromStableAcquisitions()
+    {
+        var route = NewRoute();
+        var machine = Machine(route);
+        machine.OnGameplayStable(100);
+        machine.OnEndKey(200, true);
+        machine.OnEndKey(300, true);
+        var first = route.Segments[0];
+        var undone = route.Segments[1];
+
+        var result = machine.OnUndo(350, true);
+
+        Assert.Equal(UndoSegmentStatus.Undone, result.Status);
+        Assert.Equal(undone.Id, result.SegmentId);
+        Assert.Equal([first.Id], route.Segments.Select(segment => segment.Id));
+        Assert.Same(undone, Assert.Single(route.RetainedSegments));
+        Assert.Equal([undone.Id], route.CurrentLife!.PendingSegmentIds);
+        Assert.Equal(200, route.CurrentLife.PendingStartTimestamp);
+        Assert.Equal(300, machine.PendingCaptureStartTimestamp);
+
+        machine.OnEndKey(400, true);
+        var composite = route.Segments[^1];
+        Assert.Equal((200L, 400L), (composite.StartTimestamp, composite.EndTimestamp));
+        Assert.Equal([undone.Id, route.RetainedSegments[1].Id], composite.SourceSegmentIds);
+        Assert.Equal([1, 2, 3], route.CaptureSegments.OrderBy(segment => segment.Sequence).Select(segment => segment.Sequence));
+        workspace.Store.Save(route);
+        Assert.Equal(composite.SourceSegmentIds, workspace.Store.Load(route.RouteId).Segments[^1].SourceSegmentIds);
+    }
+
+    [Fact]
+    public void UndoCannotRetractABoundaryWhenNoLifeIsActive()
+    {
+        var route = NewRoute();
+        var machine = Machine(route);
+        machine.OnGameplayStable(100);
+        machine.OnEndKey(200, true);
+        Assert.True(machine.OnDeath(320));
+        Assert.Equal(UndoSegmentStatus.NoActiveLife, machine.OnUndo(330, true).Status);
+        Assert.Single(route.Segments);
+    }
 }

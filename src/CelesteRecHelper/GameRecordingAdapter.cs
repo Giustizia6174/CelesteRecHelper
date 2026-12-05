@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
+using Celeste.Mod.Helpers;
 using CelesteRecHelper.Core.Models;
 using CelesteRecHelper.Core.Obs;
 using CelesteRecHelper.Core.Persistence;
@@ -14,6 +15,7 @@ internal sealed class GameRecordingAdapter : IAsyncDisposable
 {
     private readonly ManifestStore store;
     private readonly MediaWorkerClient mediaWorker;
+    private readonly List<RouteRun> runs = [];
     private RouteRun? current;
     private RouteRun? displayed;
     private Task closing = Task.CompletedTask;
@@ -66,6 +68,7 @@ internal sealed class GameRecordingAdapter : IAsyncDisposable
         var run = new RouteRun(store, mediaWorker, session, identity,
             Dialog.Clean(AreaData.Get(session.Area).Name), settings.ObsHost, settings.ObsPort,
             settings.ObsPassword, settings.OutputDirectory, settings.CompletionTailSeconds, closing);
+        runs.Add(run);
         current = displayed = run;
     }
 
@@ -83,16 +86,22 @@ internal sealed class GameRecordingAdapter : IAsyncDisposable
                 active.UseSession(level.Session);
             else
                 Start(level.Session, identity);
-            if (current is { } run && run.Identity == identity && run.Ready && !run.Gate.Completing)
+            if (current is { } run && run.Identity == identity && !run.Gate.Completing)
             {
                 var player = level.Tracker.GetEntity<Player>();
                 var stable = player is { Dead: false, Visible: true, InControl: true } && !player.JustRespawned &&
                     !level.FrozenOrPaused && !level.Transitioning && level.Wipe is null && level.Overlay is null;
-                var actions = run.Gate.Observe(now, stable, CelesteRecHelperModule.Settings.EndSegment.Pressed);
-                if (actions.StartLife) run.Stable(now);
-                if (actions.ConfirmEnd) run.Confirm(now);
-                else if (actions.EndIgnored) run.Notice("rechelper_recording_end_ignored");
-                if (CelesteRecHelperModule.Settings.Undo.Pressed) run.Notice("rechelper_recording_undo_pending");
+                var ready = run.Ready;
+                var actions = run.Gate.Observe(now, stable && ready, CelesteRecHelperModule.Settings.EndSegment.Pressed);
+                var undo = run.Gate.ObserveUndo(stable && ready, CelesteRecHelperModule.Settings.Undo.Pressed);
+                if (ready)
+                {
+                    if (actions.StartLife) run.Stable(now);
+                    if (actions.ConfirmEnd) run.Confirm(now);
+                    else if (actions.EndIgnored) run.Notice("rechelper_recording_end_ignored");
+                    if (undo.Undo) run.Undo(now);
+                    else if (undo.UndoIgnored) run.Notice("rechelper_recording_undo_ignored");
+                }
             }
         }
         if (current is { Ready: true } activeRun) activeRun.Tick(now);
@@ -182,6 +191,39 @@ internal sealed class GameRecordingAdapter : IAsyncDisposable
         hudScene.Add(hud);
     }
 
+    public void AddRecoveryMenu(TextMenu menu)
+    {
+        var run = current ?? displayed;
+        var status = new TextMenu.SubHeader(run?.View().Title ?? Dialog.Clean("rechelper_recovery_noroute"));
+        menu.Add(status);
+        var detail = new TextMenu.SubHeader(run?.RecoverySummary() ?? "");
+        menu.Add(detail);
+        var button = new TextMenu.Button(Dialog.Clean("rechelper_recording_recover")) { Disabled = run is null };
+        menu.Add(button);
+        button.Pressed(() =>
+        {
+            if (run is null || disposed) return;
+            button.Disabled = true;
+            status.Title = Dialog.Clean("rechelper_recovery_checking");
+            _ = Task.Run(async () =>
+            {
+                ReplayRecoveryResult result;
+                try { result = await run.RecoverAsync().ConfigureAwait(false); }
+                catch (Exception e) { result = new(ReplayRecoveryStatus.Failed, e.Message, RecordingFailureClassifier.Classify(e, RecordingFailureStage.Buffer)); }
+                Logger.Log(LogLevel.Info, "CelesteRecHelper", $"Manual recording recovery: {result.Status}: {result.Detail}");
+                _ = MainThreadHelper.Schedule(() =>
+                {
+                    if (disposed) return;
+                    status.Title = Dialog.Clean("rechelper_recovery_" + result.Status.ToString().ToLowerInvariant());
+                    var failure = result.Failure;
+                    detail.Title = failure is null ? run.RecoverySummary() : Dialog.Clean(failure.MessageKey) +
+                        (failure.ObsCode is { } code ? $" ({code}: {failure.ObsRequest})" : "");
+                    button.Disabled = false;
+                });
+            });
+        });
+    }
+
     private void OnExiting() => DisposeAsync().AsTask().GetAwaiter().GetResult();
 
     public async ValueTask DisposeAsync()
@@ -197,6 +239,7 @@ internal sealed class GameRecordingAdapter : IAsyncDisposable
         On.Monocle.Engine.Update -= Update;
         CloseCurrent(false, Stopwatch.GetTimestamp());
         await closing.ConfigureAwait(false);
+        foreach (var run in runs) await run.ShutdownConnectionAsync().ConfigureAwait(false);
     }
 
     private sealed class RouteRun
@@ -210,6 +253,9 @@ internal sealed class GameRecordingAdapter : IAsyncDisposable
         private ObsCaptureSession? capture;
         private ObsReplayGuardClient? replayGuard;
         private ReplaySaveScheduler? scheduler;
+        private readonly SemaphoreSlim recoveryGate = new(1);
+        private ReplaySaveSnapshot? closedSnapshot;
+        private ReplaySaveSnapshot? CurrentSnapshot => Volatile.Read(ref closedSnapshot) ?? Volatile.Read(ref scheduler)?.Snapshot;
         private RecordingFailure? localFailure;
         private string notice = "rechelper_recording_connecting";
         private long noticeUntil;
@@ -396,6 +442,32 @@ internal sealed class GameRecordingAdapter : IAsyncDisposable
             Notice("rechelper_recording_recorded");
             ObserveEnd(scheduler!.OnEndKeyAsync(timestamp, true), timestamp);
         }
+        public void Undo(long timestamp)
+        {
+            Notice("rechelper_recording_undo_pending");
+            ObserveUndo(scheduler!.OnUndoAsync(timestamp, true), timestamp);
+        }
+        private async void ObserveUndo(Task<UndoSegmentResult> task, long timestamp)
+        {
+            try
+            {
+                var result = await task.ConfigureAwait(false);
+                var message = result.Status switch
+                {
+                    UndoSegmentStatus.Undone => "rechelper_recording_undo_done",
+                    UndoSegmentStatus.HandoffInProgress => "rechelper_recording_undo_handoff",
+                    UndoSegmentStatus.NoActiveLife => "rechelper_recording_undo_no_life",
+                    UndoSegmentStatus.GameplayUnavailable => "rechelper_recording_undo_ignored",
+                    UndoSegmentStatus.RouteClosed => "rechelper_recording_undo_closed",
+                    _ => "rechelper_recording_undo_empty"
+                };
+                Notice(message);
+                Logger.Log(result.Status == UndoSegmentStatus.Undone ? LogLevel.Info : LogLevel.Warn,
+                    "CelesteRecHelper", $"Route {routeId:N}: undo at {timestamp}, {result.Status}, segment {result.SegmentId:N}.");
+            }
+            catch (Exception e) when (!closed) { SetFailure(scheduler?.Snapshot.Failure ?? RecordingFailureClassifier.Classify(e, RecordingFailureStage.Save)); }
+            catch (Exception) when (closed) { }
+        }
         private async void ObserveEnd(Task<EndSegmentResult> task, long timestamp)
         {
             try
@@ -422,7 +494,7 @@ internal sealed class GameRecordingAdapter : IAsyncDisposable
 
         public void ReportStatus()
         {
-            var status = Volatile.Read(ref scheduler)?.Snapshot;
+            var status = CurrentSnapshot;
             if (status is not null && status.SavedSegments != reportedSavedSegments)
             {
                 reportedSavedSegments = status.SavedSegments;
@@ -441,7 +513,7 @@ internal sealed class GameRecordingAdapter : IAsyncDisposable
                 reportedHandoffThreshold = threshold;
                 Logger.Log(LogLevel.Info, "CelesteRecHelper", $"Route {routeId:N}: long-segment handoff threshold {threshold:0.0}s.");
             }
-            var failure = status?.Failure;
+            var failure = status?.Failure ?? status?.StopFailure;
             if (failure is null || failure == reportedFailure) return;
             reportedFailure = failure;
             _ = Task.Run(() => SetFailure(failure));
@@ -455,14 +527,147 @@ internal sealed class GameRecordingAdapter : IAsyncDisposable
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Logger.Log(LogLevel.Warn, "CelesteRecHelper", e.Message); }
         }
 
+        public string RecoverySummary()
+        {
+            var status = CurrentSnapshot;
+            var failure = status?.Failure ?? status?.StopFailure ?? Volatile.Read(ref localFailure);
+            return failure is null ? Counts(status) : Dialog.Clean(failure.MessageKey) +
+                (failure.ObsCode is { } code ? $" ({code}: {failure.ObsRequest})" : "");
+        }
+
+        public async Task<ReplayRecoveryResult> RecoverAsync()
+        {
+            if (!await recoveryGate.WaitAsync(0).ConfigureAwait(false))
+                return new(ReplayRecoveryStatus.Busy, "Another manual recovery is already in progress.");
+            try
+            {
+            ReplayRecoveryResult result;
+            if (!closed && Volatile.Read(ref scheduler) is { } active)
+                result = await active.RecoverAsync().ConfigureAwait(false);
+            else if (closeTask is { IsCompleted: false } || !startup.IsCompleted)
+                return new(ReplayRecoveryStatus.Busy, "The route is still starting or closing.");
+            else
+                result = await RecoverClosedAsync().ConfigureAwait(false);
+            if (result.Status is ReplayRecoveryStatus.Resumed or ReplayRecoveryStatus.Recovered or ReplayRecoveryStatus.Stopped)
+            {
+                Volatile.Write(ref localFailure, null);
+                reportedFailure = null;
+                Notice("rechelper_recording_recovered");
+            }
+            if (closed)
+            {
+                try { RefreshClosedSnapshot(store.Load(routeId)); }
+                catch (FileNotFoundException) { }
+            }
+            return result;
+            }
+            finally { recoveryGate.Release(); }
+        }
+
+        private void RefreshClosedSnapshot(RouteManifest route)
+        {
+            var status = new ReplaySaveSnapshot(route.RouteId, route.Status, route.Segments.Count,
+                route.Segments.Count(s => s.Status == SegmentStatus.Saved),
+                route.Segments.Count(s => s.Status == SegmentStatus.SaveFailed), false,
+                capture?.OwnsReplayBuffer == true, route.LastFailure,
+                route.Segments.Count(s => s.SliceStatus == SegmentSliceStatus.Succeeded),
+                route.Segments.Count(s => s.Status == SegmentStatus.Saved && s.SliceStatus == SegmentSliceStatus.Pending),
+                route.Segments.Count(s => s.Status == SegmentStatus.Saved && s.SliceStatus == SegmentSliceStatus.Failed),
+                StopFailure: route.LastStopFailure);
+            Volatile.Write(ref closedSnapshot, status);
+        }
+
+        private async Task<ReplayRecoveryResult> RecoverClosedAsync()
+        {
+            if (client is null || capture is null)
+                return new(ReplayRecoveryStatus.OutputInactive, "No live capture session remains. Old failed intervals cannot be recaptured.");
+            if (client.State != ObsConnectionState.Connected)
+            {
+                try { await client.ConnectAsync().ConfigureAwait(false); }
+                catch (ObjectDisposedException)
+                {
+                    return new(ReplayRecoveryStatus.BufferExpired, "The closed route's capture connection has ended. Existing files were retained.");
+                }
+            }
+            var actual = await capture.InspectRecoveryAsync().ConfigureAwait(false);
+            RouteManifest route;
+            try { route = store.Load(routeId); }
+            catch (FileNotFoundException) { return new(ReplayRecoveryStatus.NoFailure, "The empty route has already been removed."); }
+            var session = route.ObsSessions.Single();
+            var machine = new SegmentStateMachine(route, session.Id);
+            var recovered = false;
+            if (actual.CompletedReplay is { } replay)
+            {
+                var request = route.SaveRequests.SingleOrDefault(r => r.RequestedAtTimestamp == replay.RequestedAtTimestamp &&
+                    r.Status is SaveRequestStatus.Pending or SaveRequestStatus.Failed);
+                if (request is not null)
+                {
+                    machine.OnSaveRecovered(request.Id, replay);
+                    var handoff = route.Handoffs.SingleOrDefault(h => h.SaveRequestId == request.Id);
+                    if (handoff is not null)
+                    {
+                        handoff.ReplayMediaId = route.Media.Single(m => m.SaveRequestId == request.Id).Id;
+                        handoff.FailureReason = null;
+                        if (handoff.Recording is { } completed) machine.CompleteHandoff(handoff, completed);
+                    }
+                    store.Save(route);
+                    if ((handoff is null || handoff.Status == HandoffStatus.Captured) &&
+                        route.CaptureSegments.Any(s => s.SaveRequestId == request.Id && s.Status == SegmentStatus.Saved &&
+                            s.SliceStatus != SegmentSliceStatus.Succeeded))
+                    {
+                        try { machine.ApplyCutResult(await mediaWorker.CutSegmentsAsync(machine.CreateCutRequest(request.Id), CancellationToken.None).ConfigureAwait(false)); }
+                        catch (Exception e) { machine.OnCutFailed(request.Id, e.Message); }
+                        store.Save(route);
+                        SegmentCutFiles.RemoveUnusedReplays(machine, store.Save);
+                        SegmentCutFiles.RemoveUnreferencedClips(machine, store.Save);
+                    }
+                    recovered = true;
+                }
+            }
+            if (actual.ReplayActive && !actual.OwnershipVerified)
+                return new(ReplayRecoveryStatus.OwnershipUncertain, "Actual OBS replay is active without verified ownership. No output was controlled.");
+            if (actual.ReplayActive)
+            {
+                try { await capture.StopAsync(endpoint).ConfigureAwait(false); }
+                catch (Exception e)
+                {
+                    route.LastStopFailure = RecordingFailureClassifier.Classify(e, RecordingFailureStage.Stop);
+                    store.Save(route);
+                    return new(ReplayRecoveryStatus.Failed, e.Message, route.LastStopFailure);
+                }
+            }
+            session.ReplayBufferWasActive = false;
+            session.EndedAtUtc ??= DateTimeOffset.UtcNow;
+            route.LastStopFailure = null;
+            store.Save(route);
+            if (actual.SaveUncertain)
+                return new(ReplayRecoveryStatus.WaitingForSave, "The original save remains ambiguous; source files and request history were retained.");
+            if (route.Segments.Any(s => s.Status == SegmentStatus.SaveFailed))
+            {
+                route.LastFailure = RecordingFailureClassifier.Classify(
+                    new ReplayCoverageExpiredException("This route's replay buffer stopped. Missing intervals cannot be recaptured."), RecordingFailureStage.Save);
+                store.Save(route);
+                return new(ReplayRecoveryStatus.BufferExpired, route.LastFailure.Detail, route.LastFailure);
+            }
+            route.LastFailure = null;
+            store.Save(route);
+            return new(recovered ? ReplayRecoveryStatus.Recovered : ReplayRecoveryStatus.Stopped,
+                recovered ? "The original late save was recovered." : "Actual OBS outputs were queried and owned replay cleanup has completed.");
+        }
+
+        public async Task ShutdownConnectionAsync()
+        {
+            if (client is not null) await client.DisposeAsync().ConfigureAwait(false);
+        }
+
         public RecordingHudView View()
         {
-            var status = Volatile.Read(ref scheduler)?.Snapshot;
-            var failure = status?.Failure ?? Volatile.Read(ref localFailure);
+            var status = CurrentSnapshot;
+            var failure = status?.Failure ?? status?.StopFailure ?? Volatile.Read(ref localFailure);
             if (failure is not null)
             {
                 var code = failure.ObsCode is { } value ? $" ({value}: {failure.ObsRequest})" : "";
-                return new RecordingHudView(Dialog.Clean("rechelper_recording_suspended"),
+                return new RecordingHudView(Dialog.Clean(failure.Stage == RecordingFailureStage.Stop ? "rechelper_recording_stop_failed" : "rechelper_recording_suspended"),
                     Dialog.Clean(failure.MessageKey) + code, Counts(status) + " / " +
                     Dialog.Clean(status?.ReplayBufferOwned == true ? "rechelper_recording_buffer_owned" : "rechelper_recording_buffer_check"), true);
             }
@@ -512,7 +717,9 @@ internal sealed class GameRecordingAdapter : IAsyncDisposable
             {
                 client.StateChanged -= OnConnectionState;
                 client.EventReceived -= OnObsEvent;
-                await client.DisposeAsync().ConfigureAwait(false);
+                // Keep the sole late-event observer and the ownership evidence available to manual recovery.
+                if (capture?.SaveUncertain != true && scheduler?.Snapshot.StopFailure is null)
+                    await client.DisposeAsync().ConfigureAwait(false);
             }
             if (schedulerStoppedCleanly)
             {

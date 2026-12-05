@@ -27,6 +27,7 @@ public static class RecordingFailureClassifier
         }
         return error switch
         {
+            ReplayCoverageExpiredException => new(RecordingFailureKind.CoverageExpired, stage, "rechelper_error_coverage_expired", error.Message),
             ObsReplayStoppedException => new(RecordingFailureKind.OutputStopped, stage, "rechelper_error_buffer_stopped", error.Message),
             ObsAuthenticationException => new(RecordingFailureKind.Authentication, stage, "rechelper_error_auth", error.Message),
             OperationCanceledException or TimeoutException => new(RecordingFailureKind.Timeout, stage, "rechelper_error_timeout", error.Message),

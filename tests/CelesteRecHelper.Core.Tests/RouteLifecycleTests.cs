@@ -141,4 +141,20 @@ public sealed class RouteLifecycleTests : IDisposable
         return route;
     }
 
+
+    [Fact]
+    public void ClosedRouteWithRetainedUndoAcquisitionIsNotDeleted()
+    {
+        var route = NewClosedEmptyRoute();
+        route.LastCaptureSequence = 1;
+        route.RetainedSegments.Add(new LogicalSegment
+        {
+            Sequence = 1, LifeId = Guid.NewGuid(), ObsSessionId = route.ObsSessions[0].Id,
+            StartTimestamp = 100, EndTimestamp = 200
+        });
+        workspace.Store.Save(route);
+
+        Assert.False(workspace.Store.DeleteIfEmptyClosedRoute(route.RouteId));
+        Assert.True(File.Exists(workspace.Store.GetManifestPath(route.RouteId)));
+    }
 }

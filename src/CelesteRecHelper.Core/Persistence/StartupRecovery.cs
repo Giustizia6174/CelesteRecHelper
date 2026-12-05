@@ -1,6 +1,7 @@
 using System.Text.Json;
 using CelesteRecHelper.Core.Models;
 using CelesteRecHelper.Core.Obs;
+using CelesteRecHelper.Core.Recording;
 
 namespace CelesteRecHelper.Core.Persistence;
 
@@ -81,7 +82,7 @@ public sealed class StartupRecovery(ManifestStore store)
                     request.OutputPath = media.FilePath;
                     request.Status = SaveRequestStatus.Saved;
                     request.FailureReason = null;
-                    foreach (var segment in route.Segments.Where(s => s.SaveRequestId == request.Id))
+                    foreach (var segment in route.CaptureSegments.Where(s => s.SaveRequestId == request.Id))
                     {
                         segment.Status = SegmentStatus.Saved;
                         segment.FailureReason = null;
@@ -117,11 +118,20 @@ public sealed class StartupRecovery(ManifestStore store)
                 changed = true;
             }
 
-            foreach (var segment in route.Segments.Where(s => s.Status == SegmentStatus.Recorded))
+            foreach (var segment in route.CaptureSegments.Where(s => s.Status == SegmentStatus.Recorded))
             {
                 segment.Status = SegmentStatus.SaveFailed;
                 segment.FailureReason = "The game stopped before this segment was saved.";
                 changed = true;
+            }
+            var refreshSessionId = route.CurrentLife?.ObsSessionId ?? route.ObsSessions.FirstOrDefault()?.Id;
+            if (refreshSessionId is { } sessionId)
+            {
+                var previousSequence = route.LastCaptureSequence;
+                var previousUnsequenced = route.CaptureSegments.Count(s => s.Sequence == 0);
+                new SegmentStateMachine(route, sessionId).RefreshCompositeSegments();
+                changed |= route.LastCaptureSequence != previousSequence ||
+                    route.CaptureSegments.Count(s => s.Sequence == 0) != previousUnsequenced;
             }
             if (changed)
             {

@@ -30,10 +30,11 @@ public sealed partial class ReplaySaveScheduler : IAsyncDisposable
     private bool stopAttempted;
     private Exception? storageFailure;
     private Exception? outputFailure;
+    private Exception? stopFailure;
     private RecordingFailureStage outputFailureStage = RecordingFailureStage.Save;
     private ReplaySaveSnapshot snapshot = null!;
     public ReplaySaveSnapshot Snapshot => Volatile.Read(ref snapshot);
-    public Exception? Failure => Volatile.Read(ref storageFailure) ?? Volatile.Read(ref outputFailure);
+    public Exception? Failure => Volatile.Read(ref storageFailure) ?? Volatile.Read(ref outputFailure) ?? Volatile.Read(ref stopFailure);
 
     public ReplaySaveScheduler(SegmentStateMachine machine, ObsCaptureSession capture,
         Action<RouteManifest> persist, string endpoint, TimeSpan? saveTimeout = null,
@@ -68,6 +69,8 @@ public sealed partial class ReplaySaveScheduler : IAsyncDisposable
         ChangeAsync(() => machine.OnGameplayStable(timestamp), changed => changed);
     public Task<EndSegmentResult> OnEndKeyAsync(long timestamp, bool gameplayAvailable) =>
         ChangeAsync(() => machine.OnEndKey(timestamp, gameplayAvailable), r => r.Status == EndSegmentStatus.Recorded);
+    public Task<UndoSegmentResult> OnUndoAsync(long timestamp, bool gameplayAvailable) =>
+        ChangeAsync(() => machine.OnUndo(timestamp, gameplayAvailable), r => r.Status == UndoSegmentStatus.Undone);
     public Task<bool> OnDeathAsync(long timestamp) => ChangeAsync(() => machine.OnDeath(timestamp), changed => changed);
     public Task<EndSegmentResult> OnCompletedAsync(long timestamp) =>
         ChangeAsync(() => machine.OnCompleted(timestamp), r => r.Status != EndSegmentStatus.RouteClosed);
@@ -120,6 +123,8 @@ public sealed partial class ReplaySaveScheduler : IAsyncDisposable
                 {
                     if (outputFailure is not null) FailUnassignedSegments(outputFailure.Message);
                     Persist();
+                    SegmentCutFiles.RemoveUnusedReplays(machine, PersistRoute);
+                    SegmentCutFiles.RemoveUnreferencedClips(machine, PersistRoute);
                     if (machine.ActiveHandoff?.DiscardRequested == true) overlapCancellation?.Cancel();
                 }
                 return result;
@@ -163,9 +168,9 @@ public sealed partial class ReplaySaveScheduler : IAsyncDisposable
         if (storageFailure is null)
         {
             if (PumpHandoff()) return;
-            var queued = machine.Route.Segments.Where(s => s.ObsSessionId == session.Id &&
-                s.Status == SegmentStatus.Recorded && s.HandoffId is null && s.SaveRequestId is null).Select(s => s.Id).ToArray();
-            if (outputFailure is null && queued.Length > 0)
+            var queued = machine.Route.CaptureSegments.Where(s => s.ObsSessionId == session.Id &&
+                s.Status == SegmentStatus.Recorded && s.HandoffId is null && s.SaveRequestId is null && machine.HasCaptureConsumer(s.Id)).Select(s => s.Id).ToArray();
+            if (outputFailure is null && stopFailure is null && queued.Length > 0)
             {
                 busy = true;
                 _ = Task.Run(() => SaveBatchAsync(queued));
@@ -192,7 +197,9 @@ public sealed partial class ReplaySaveScheduler : IAsyncDisposable
             {
                 ThrowIfStorageFailed();
                 ct.ThrowIfCancellationRequested();
-                machine.BeginSave(request, segmentIds);
+                var needed = segmentIds.Where(machine.HasCaptureConsumer).ToArray();
+                if (needed.Length == 0) throw new ReplaySaveDiscardedException();
+                machine.BeginSave(request, needed);
                 requestId = request.Id;
                 Persist();
                 return true;
@@ -213,8 +220,10 @@ public sealed partial class ReplaySaveScheduler : IAsyncDisposable
                     }
                     catch (Exception e) { failure = e; }
                 }
+                if (failure is ReplaySaveDiscardedException) return false;
                 if (failure is not null)
                 {
+                    outputFailureStage = RecordingFailureStage.Save;
                     outputFailure = failure;
                     machine.Route.LastFailure = RecordingFailureClassifier.Classify(failure, RecordingFailureStage.Save);
                     if (machine.ActiveHandoff is { } handoff) handoff.FailureReason = failure.Message;
@@ -222,6 +231,8 @@ public sealed partial class ReplaySaveScheduler : IAsyncDisposable
                     FailUnassignedSegments(failure.Message);
                 }
                 Persist(); // Publish the OBS result before starting cuts, sending another save, or stopping the buffer.
+                SegmentCutFiles.RemoveUnusedReplays(machine, PersistRoute);
+                SegmentCutFiles.RemoveUnreferencedClips(machine, PersistRoute);
                 if (failure is null && cut is not null)
                 {
                     try { QueueCut(machine.CreateCutRequest(requestId!.Value)); }
@@ -275,10 +286,12 @@ public sealed partial class ReplaySaveScheduler : IAsyncDisposable
                     {
                         // Retain the highest observed average bitrate and the estimator's existing safety margins.
                         measuredBitsPerSecond = Math.Max(measuredBitsPerSecond, probe.FileSizeBytes * 8.0 / probe.DurationSeconds);
+                        capture.ObserveBitrate(measuredBitsPerSecond);
                         handoffSeconds = ReplayCapacityEstimator.Estimate(replayConfiguration, measuredBitsPerSecond).HandoffSeconds;
                     }
                     Persist();
                     SegmentCutFiles.RemoveUnusedReplays(machine, PersistRoute);
+                    SegmentCutFiles.RemoveUnreferencedClips(machine, PersistRoute);
                     return true;
                 }).ConfigureAwait(false);
             }
@@ -307,16 +320,14 @@ public sealed partial class ReplaySaveScheduler : IAsyncDisposable
                 busy = false;
                 if (failure is not null)
                 {
-                    if (outputFailure is null)
-                    {
-                        outputFailure = failure;
-                        outputFailureStage = RecordingFailureStage.Stop;
-                    }
-                    machine.Route.LastFailure = RecordingFailureClassifier.Classify(failure, RecordingFailureStage.Stop);
+                    stopFailure = failure;
+                    machine.Route.LastStopFailure = RecordingFailureClassifier.Classify(failure, RecordingFailureStage.Stop);
                     Persist();
                 }
                 else
                 {
+                    stopFailure = null;
+                    machine.Route.LastStopFailure = null;
                     session.ReplayBufferWasActive = false;
                     session.EndedAtUtc = DateTimeOffset.UtcNow;
                     Persist();
@@ -330,7 +341,7 @@ public sealed partial class ReplaySaveScheduler : IAsyncDisposable
     private void PublishSnapshot()
     {
         var route = machine.Route;
-        var error = Failure;
+        var error = storageFailure ?? outputFailure;
         var failure = error is null ? null : RecordingFailureClassifier.Classify(error,
             storageFailure is not null ? RecordingFailureStage.Manifest : outputFailureStage);
         // A failed result write must not present the uncommitted in-memory state as saved.
@@ -345,12 +356,12 @@ public sealed partial class ReplaySaveScheduler : IAsyncDisposable
         Volatile.Write(ref snapshot, new ReplaySaveSnapshot(route.RouteId, route.Status, recorded, saved, failed,
             busy, capture.OwnsReplayBuffer, failure, cutSegments, pendingCuts, failedCuts,
             machine.ActiveHandoff?.Status, route.Segments.Count(s => s.HandoffId is not null &&
-                s.Status == SegmentStatus.Saved && s.SliceStatus != SegmentSliceStatus.Succeeded), handoffSeconds));
+                s.Status == SegmentStatus.Saved && s.SliceStatus != SegmentSliceStatus.Succeeded), handoffSeconds, machine.Route.LastStopFailure));
     }
 
     private void FailUnassignedSegments(string reason)
     {
-        foreach (var segment in machine.Route.Segments.Where(s => s.ObsSessionId == session.Id &&
+        foreach (var segment in machine.Route.CaptureSegments.Where(s => s.ObsSessionId == session.Id &&
             s.Status == SegmentStatus.Recorded && s.SaveRequestId is null))
         {
             segment.Status = SegmentStatus.SaveFailed;
@@ -362,13 +373,19 @@ public sealed partial class ReplaySaveScheduler : IAsyncDisposable
 
     private void PersistRoute(RouteManifest route)
     {
-        try { persist(route); }
+        try
+        {
+            machine.RefreshCompositeSegments();
+            persist(route);
+        }
         catch (Exception e)
         {
             storageFailure = e;
             throw;
         }
     }
+
+    private sealed class ReplaySaveDiscardedException : Exception;
 
     private void ThrowIfStorageFailed()
     {
@@ -411,7 +428,12 @@ public sealed partial class ReplaySaveScheduler : IAsyncDisposable
             await Submit(() =>
             {
                 ThrowIfStorageFailed();
-                if (machine.OnExit(Stopwatch.GetTimestamp())) Persist();
+                if (machine.OnExit(Stopwatch.GetTimestamp()))
+                {
+                    Persist();
+                    SegmentCutFiles.RemoveUnusedReplays(machine, PersistRoute);
+                    SegmentCutFiles.RemoveUnreferencedClips(machine, PersistRoute);
+                }
                 return true;
             }).ConfigureAwait(false);
         }

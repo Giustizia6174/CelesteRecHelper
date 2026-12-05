@@ -107,7 +107,8 @@ public sealed partial class ReplaySaveScheduler
         {
             machine.OnSaveSucceeded(handoff.SaveRequestId!.Value, replay!);
             handoff.ReplayMediaId = machine.Route.Media.Single(m => m.SaveRequestId == handoff.SaveRequestId).Id;
-            handoff.Status = HandoffStatus.Recording;
+            if (handoff.Recording is { } completed) machine.CompleteHandoff(handoff, completed);
+            else handoff.Status = HandoffStatus.Recording;
         }).ConfigureAwait(false);
     }
 
@@ -150,12 +151,21 @@ public sealed partial class ReplaySaveScheduler
                 }
                 if (failure is not null)
                 {
-                    outputFailure ??= failure;
-                    outputFailureStage = stage;
+                    if (stage == RecordingFailureStage.Stop)
+                    {
+                        stopFailure = failure;
+                        machine.Route.LastStopFailure = RecordingFailureClassifier.Classify(failure, stage);
+                    }
+                    else
+                    {
+                        outputFailure ??= failure;
+                        outputFailureStage = stage;
+                    }
                     handoff.FailureReason = failure.Message;
                     handoff.Status = handoff.StopAttempted || !recording!.OwnsRecording
                         ? HandoffStatus.Failed : HandoffStatus.Recording;
-                    machine.Route.LastFailure = RecordingFailureClassifier.Classify(failure, stage);
+                    if (stage != RecordingFailureStage.Stop)
+                        machine.Route.LastFailure = RecordingFailureClassifier.Classify(failure, stage);
                     if (handoff.SaveRequestId is { } id) machine.OnSaveFailed(id, failure.Message);
                     FailUnassignedSegments(failure.Message);
                 }
@@ -182,8 +192,7 @@ public sealed partial class ReplaySaveScheduler
         foreach (var id in new[] { handoff.ReplayMediaId, handoff.RecordingMediaId }.OfType<Guid>())
         {
             var source = machine.Route.Media.SingleOrDefault(m => m.Id == id);
-            if (source is null || machine.Route.Segments.Any(s => s.Media.Any(r => r.MediaId == id)) ||
-                machine.Route.CurrentLife?.PendingMedia.Any(r => r.MediaId == id) == true) continue;
+            if (source is null || MediaReferences.IsPathReferenced(machine.Route, source.FilePath)) continue;
             try { File.Delete(source.FilePath); }
             catch (IOException) { continue; }
             catch (UnauthorizedAccessException) { continue; }

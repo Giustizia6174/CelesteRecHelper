@@ -133,3 +133,15 @@ public static class RecordingToasts
         return line.Length > max ? line[..max] + "…" : line;
     }
 }
+
+/// <summary>Shows each distinct failure once per route until recovery. Safe across threads: the same failure
+/// can be reported by the snapshot poll and by a failed task at the same time.</summary>
+public sealed class FailureToastFilter
+{
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> shown = new();
+
+    public bool ShouldShow(RecordingFailure failure) =>
+        shown.TryAdd($"{failure.Stage}|{failure.Kind}|{failure.MessageKey}|{failure.ObsCode}", 0);
+
+    public void Reset() => shown.Clear();
+}

@@ -304,6 +304,7 @@ internal sealed class GameRecordingAdapter : IAsyncDisposable
         private long lastHandoffTick;
         private double? reportedHandoffThreshold;
         private readonly RecordingToastTracker toastTracker = new();
+        private readonly FailureToastFilter failureToasts = new();
         public Session GameSession { get; private set; }
         public RouteIdentity Identity { get; }
         public GameplayEventGate Gate { get; }
@@ -563,8 +564,10 @@ internal sealed class GameRecordingAdapter : IAsyncDisposable
         private void SetFailure(RecordingFailure failure)
         {
             var first = Interlocked.CompareExchange(ref localFailure, failure, null) is null;
-            CelesteRecHelperModule.Toast(RecordingToasts.FailureKey(failure), ToastLevel.Error,
-                "@" + failure.MessageKey, failure.ObsCode is { } code ? $" ({code})" : "");
+            // The same failure can arrive from the snapshot poll and from a task's exception at once.
+            if (failureToasts.ShouldShow(failure))
+                CelesteRecHelperModule.Toast(RecordingToasts.FailureKey(failure), ToastLevel.Error,
+                    "@" + failure.MessageKey, failure.ObsCode is { } code ? $" ({code})" : "");
             Logger.Log(LogLevel.Warn, "CelesteRecHelper", $"Route {routeId:N}: {failure.Kind}/{failure.Stage}: {failure.Detail}");
             try { AtomicJsonFile.Write(Path.Combine(store.RootDirectory, "diagnostics", "recording", routeId.ToString("N"), first ? "failure.json" : $"failure-{failure.Stage}.json"), failure); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Logger.Log(LogLevel.Warn, "CelesteRecHelper", e.Message); }
@@ -595,6 +598,7 @@ internal sealed class GameRecordingAdapter : IAsyncDisposable
             {
                 Volatile.Write(ref localFailure, null);
                 reportedFailure = null;
+                failureToasts.Reset(); // A later failure after recovery is new and should be shown.
                 Notice("rechelper_recording_recovered");
                 CelesteRecHelperModule.Toast("rechelper_toast_recovered", ToastLevel.Success);
             }

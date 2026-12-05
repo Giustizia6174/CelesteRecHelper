@@ -124,4 +124,20 @@ public sealed class StatusToastTests
         Assert.Equal(61, failed.Args[0].Length);
         Assert.Null(RecordingToasts.MergeFinished(job with { State = BackgroundJobState.Running }, null));
     }
+
+    [Fact]
+    public async Task EachDistinctFailureIsShownOnceEvenWhenReportedConcurrentlyUntilReset()
+    {
+        var filter = new FailureToastFilter();
+        var timeout = new RecordingFailure(RecordingFailureKind.Timeout, RecordingFailureStage.Save, "rechelper_error_timeout", "a");
+        var shown = await Task.WhenAll(Enumerable.Range(0, 64).Select(i =>
+            Task.Run(() => filter.ShouldShow(timeout with { Detail = "report " + i }))));
+        Assert.Equal(1, shown.Count(x => x));
+        Assert.True(filter.ShouldShow(timeout with { Stage = RecordingFailureStage.Stop }));
+        Assert.True(filter.ShouldShow(new RecordingFailure(RecordingFailureKind.ObsRejected, RecordingFailureStage.Save,
+            "rechelper_error_obs_notrunning", "b", 501)));
+        Assert.False(filter.ShouldShow(timeout));
+        filter.Reset();
+        Assert.True(filter.ShouldShow(timeout));
+    }
 }

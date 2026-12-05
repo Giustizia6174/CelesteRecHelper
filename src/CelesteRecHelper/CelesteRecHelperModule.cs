@@ -1,4 +1,6 @@
+using System.Diagnostics;
 using CelesteRecHelper.Core.Persistence;
+using CelesteRecHelper.Core.Recording;
 
 namespace Celeste.Mod.CelesteRecHelper;
 
@@ -13,6 +15,11 @@ public sealed class CelesteRecHelperModule : EverestModule
     private GameRecordingAdapter? recording;
     private MergeMenu? mergeMenu;
 
+    /// <summary>Bottom-left notices, shown only while the full recording HUD is hidden.</summary>
+    internal static StatusToastQueue Toasts { get; } = new(Stopwatch.Frequency);
+    internal static void Toast(string key, ToastLevel level = ToastLevel.Info, params string[] args) =>
+        Toasts.Push(Stopwatch.GetTimestamp(), new ToastEvent(key, level, args));
+
     public CelesteRecHelperModule() => Instance = this;
 
     public override void Load()
@@ -25,7 +32,7 @@ public sealed class CelesteRecHelperModule : EverestModule
             obsMenu = new ObsMenu(this);
             var worker = Path.Combine(Metadata.PathDirectory, "worker", "CelesteRecHelper.Worker.exe");
             mergeMenu = new MergeMenu(Manifests, worker);
-            recording = new GameRecordingAdapter(Manifests, worker);
+            recording = new GameRecordingAdapter(Manifests, worker, () => mergeMenu?.PollAnnouncements());
             Logger.Log(LogLevel.Info, "CelesteRecHelper",
                 $"Manifest storage initialized. Data: {Manifests.RootDirectory}; interrupted routes: " +
                 $"{Recovery.InterruptedRoutes.Count}; recovered saves: {Recovery.RecoveredSaves}; " +

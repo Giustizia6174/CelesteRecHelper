@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Text.Json;
 using CelesteRecHelper.Core.Models;
 using CelesteRecHelper.Core.Persistence;
+using CelesteRecHelper.Core.Recording;
 using Monocle;
 
 namespace Celeste.Mod.CelesteRecHelper;
@@ -10,6 +11,8 @@ namespace Celeste.Mod.CelesteRecHelper;
 internal sealed class MergeMenu(ManifestStore store, string executable) : IDisposable
 {
     private readonly Dictionary<Guid, Process> launched = [];
+    private readonly HashSet<Guid> pendingAnnouncements = [];
+    private long nextAnnouncementPoll;
 
     public void AddTo(TextMenu menu)
     {
@@ -92,6 +95,7 @@ internal sealed class MergeMenu(ManifestStore store, string executable) : IDispo
             try
             {
                 launched[job.JobId] = Process.Start(info) ?? throw new IOException("Could not start merge worker.");
+                pendingAnnouncements.Add(job.JobId);
                 Logger.Log(LogLevel.Info, "CelesteRecHelper", $"Merge job {job.JobId:N} started for route {job.RouteId:N}. Request: {job.RequestPath}");
             }
             catch (Exception e) when (IsDataError(e) || e is System.ComponentModel.Win32Exception)
@@ -128,6 +132,36 @@ internal sealed class MergeMenu(ManifestStore store, string executable) : IDispo
         });
         ((Entity)menu).Add(new StatusPoller(Refresh));
         Refresh();
+    }
+
+    /// <summary>Called every frame by the game loop: announce each launched merge once when it finishes,
+    /// even after the menu has closed. Reads at most two small status files per second.</summary>
+    public void PollAnnouncements()
+    {
+        if (pendingAnnouncements.Count == 0) return;
+        var now = Stopwatch.GetTimestamp();
+        if (now < nextAnnouncementPoll) return;
+        nextAnnouncementPoll = now + Stopwatch.Frequency / 2;
+        foreach (var id in pendingAnnouncements.ToArray())
+        {
+            var path = Path.Combine(store.GetJobDirectory(id), "status.json");
+            try { AnnounceFinished(AtomicJsonFile.Read<BackgroundJobStatus>(path)); }
+            catch (Exception e) when (IsDataError(e)) { }
+        }
+    }
+
+    private void AnnounceFinished(BackgroundJobStatus job)
+    {
+        if (job.State is not (BackgroundJobState.Succeeded or BackgroundJobState.Failed) ||
+            !pendingAnnouncements.Remove(job.JobId)) return;
+        string? name = null;
+        if (job.State == BackgroundJobState.Succeeded && job.ResultPath is { } path)
+        {
+            try { name = Path.GetFileName(AtomicJsonFile.Read<RouteMergeResult>(path).FilePath); }
+            catch (Exception e) when (IsDataError(e)) { }
+        }
+        if (RecordingToasts.MergeFinished(job, name) is { } toast)
+            CelesteRecHelperModule.Toasts.Push(Stopwatch.GetTimestamp(), toast);
     }
 
     private BackgroundJobStatus? LatestJob(Guid routeId)

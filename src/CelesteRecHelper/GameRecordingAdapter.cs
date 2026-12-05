@@ -21,11 +21,16 @@ internal sealed class GameRecordingAdapter : IAsyncDisposable
     private Task closing = Task.CompletedTask;
     private Scene? hudScene;
     private RecordingHud? hud;
+    private Scene? toastScene;
+    private StatusToastOverlay? toastOverlay;
     private bool disposed;
 
-    public GameRecordingAdapter(ManifestStore store, string workerExecutable)
+    private readonly Action pollBackground;
+
+    public GameRecordingAdapter(ManifestStore store, string workerExecutable, Action? pollBackground = null)
     {
         this.store = store;
+        this.pollBackground = pollBackground ?? (() => { });
         mediaWorker = new MediaWorkerClient(store, workerExecutable);
         closing = Task.Run(async () =>
         {
@@ -98,9 +103,17 @@ internal sealed class GameRecordingAdapter : IAsyncDisposable
                 {
                     if (actions.StartLife) run.Stable(now);
                     if (actions.ConfirmEnd) run.Confirm(now);
-                    else if (actions.EndIgnored) run.Notice("rechelper_recording_end_ignored");
+                    else if (actions.EndIgnored)
+                    {
+                        run.Notice("rechelper_recording_end_ignored");
+                        CelesteRecHelperModule.Toast("rechelper_toast_end_ignored", ToastLevel.Warning);
+                    }
                     if (undo.Undo) run.Undo(now);
-                    else if (undo.UndoIgnored) run.Notice("rechelper_recording_undo_ignored");
+                    else if (undo.UndoIgnored)
+                    {
+                        run.Notice("rechelper_recording_undo_ignored");
+                        CelesteRecHelperModule.Toast("rechelper_toast_undo_unavailable", ToastLevel.Warning);
+                    }
                 }
             }
         }
@@ -109,6 +122,8 @@ internal sealed class GameRecordingAdapter : IAsyncDisposable
             CloseCurrent(true, now);
         displayed?.ReportStatus();
         AttachHud();
+        AttachToastOverlay();
+        pollBackground();
     }
 
     private void OnDeath(Player player)
@@ -122,7 +137,10 @@ internal sealed class GameRecordingAdapter : IAsyncDisposable
         if (current is not { } run || run.Identity != IdentityOf(level.Session)) return;
         var player = level.Tracker.GetEntity<Player>();
         if (run.Gate.TryBeginCompletion(Stopwatch.GetTimestamp(), player is { Dead: false }))
+        {
             run.Notice("rechelper_recording_tail");
+            CelesteRecHelperModule.Toast("rechelper_toast_completed", ToastLevel.Success);
+        }
     }
 
     private void OnExit(Level level, LevelExit exit, LevelExit.Mode mode, Session session, HiresSnow snow)
@@ -191,6 +209,22 @@ internal sealed class GameRecordingAdapter : IAsyncDisposable
         hudScene.Add(hud);
     }
 
+    private void AttachToastOverlay()
+    {
+        // Only levels draw HUD-tagged entities; menus outside a level show the merge status inline instead.
+        if (Engine.Scene is not Level level)
+        {
+            toastScene = null;
+            toastOverlay = null;
+            return;
+        }
+        if (toastScene == level && toastOverlay is { WasRemoved: false }) return;
+        toastOverlay?.RemoveSelf();
+        toastScene = level;
+        toastOverlay = new StatusToastOverlay(CelesteRecHelperModule.Toasts);
+        level.Add(toastOverlay);
+    }
+
     public void AddRecoveryMenu(TextMenu menu)
     {
         var run = current ?? displayed;
@@ -231,6 +265,7 @@ internal sealed class GameRecordingAdapter : IAsyncDisposable
         if (disposed) return;
         disposed = true;
         hud?.RemoveSelf();
+        toastOverlay?.RemoveSelf();
         Everest.Events.Level.OnEnter -= OnEnter;
         Everest.Events.Level.OnExit -= OnExit;
         Everest.Events.Level.OnComplete -= OnComplete;
@@ -268,6 +303,7 @@ internal sealed class GameRecordingAdapter : IAsyncDisposable
         private int reportedFailedCuts;
         private long lastHandoffTick;
         private double? reportedHandoffThreshold;
+        private readonly RecordingToastTracker toastTracker = new();
         public Session GameSession { get; private set; }
         public RouteIdentity Identity { get; }
         public GameplayEventGate Gate { get; }
@@ -355,6 +391,7 @@ internal sealed class GameRecordingAdapter : IAsyncDisposable
                         handoffSeconds: diagnostics.Capacity.HandoffSeconds, replayConfiguration: diagnostics.Configuration);
                     Volatile.Write(ref scheduler, started);
                     Notice("rechelper_recording_started");
+                    CelesteRecHelperModule.Toast("rechelper_toast_started", ToastLevel.Success);
                     Logger.Log(LogLevel.Info, "CelesteRecHelper",
                         $"Route {routeId:N} started: {identity.MapSid}, mode {identity.AreaMode}, slot {identity.SaveSlot}.");
                 }
@@ -462,6 +499,8 @@ internal sealed class GameRecordingAdapter : IAsyncDisposable
                     _ => "rechelper_recording_undo_empty"
                 };
                 Notice(message);
+                if (RecordingToasts.UndoKey(result.Status) is { } toast)
+                    CelesteRecHelperModule.Toast(toast, result.Status == UndoSegmentStatus.Undone ? ToastLevel.Success : ToastLevel.Warning);
                 Logger.Log(result.Status == UndoSegmentStatus.Undone ? LogLevel.Info : LogLevel.Warn,
                     "CelesteRecHelper", $"Route {routeId:N}: undo at {timestamp}, {result.Status}, segment {result.SegmentId:N}.");
             }
@@ -495,6 +534,8 @@ internal sealed class GameRecordingAdapter : IAsyncDisposable
         public void ReportStatus()
         {
             var status = CurrentSnapshot;
+            foreach (var toast in toastTracker.Observe(status))
+                CelesteRecHelperModule.Toasts.Push(Stopwatch.GetTimestamp(), toast);
             if (status is not null && status.SavedSegments != reportedSavedSegments)
             {
                 reportedSavedSegments = status.SavedSegments;
@@ -522,6 +563,8 @@ internal sealed class GameRecordingAdapter : IAsyncDisposable
         private void SetFailure(RecordingFailure failure)
         {
             var first = Interlocked.CompareExchange(ref localFailure, failure, null) is null;
+            CelesteRecHelperModule.Toast(RecordingToasts.FailureKey(failure), ToastLevel.Error,
+                "@" + failure.MessageKey, failure.ObsCode is { } code ? $" ({code})" : "");
             Logger.Log(LogLevel.Warn, "CelesteRecHelper", $"Route {routeId:N}: {failure.Kind}/{failure.Stage}: {failure.Detail}");
             try { AtomicJsonFile.Write(Path.Combine(store.RootDirectory, "diagnostics", "recording", routeId.ToString("N"), first ? "failure.json" : $"failure-{failure.Stage}.json"), failure); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Logger.Log(LogLevel.Warn, "CelesteRecHelper", e.Message); }
@@ -553,6 +596,7 @@ internal sealed class GameRecordingAdapter : IAsyncDisposable
                 Volatile.Write(ref localFailure, null);
                 reportedFailure = null;
                 Notice("rechelper_recording_recovered");
+                CelesteRecHelperModule.Toast("rechelper_toast_recovered", ToastLevel.Success);
             }
             if (closed)
             {
@@ -711,6 +755,9 @@ internal sealed class GameRecordingAdapter : IAsyncDisposable
                 }
                 catch (Exception e) { SetFailure(active.Snapshot.Failure ?? RecordingFailureClassifier.Classify(e, RecordingFailureStage.Stop)); }
             }
+            if (scheduler is { } finished)
+                CelesteRecHelperModule.Toast("rechelper_toast_route_ended", ToastLevel.Info,
+                    finished.Snapshot.RecordedSegments.ToString());
             if (schedulerStoppedCleanly && replayGuard is not null)
                 await replayGuard.ReleaseAsync().ConfigureAwait(false);
             if (client is not null)

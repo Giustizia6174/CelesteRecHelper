@@ -174,4 +174,75 @@ public sealed class RouteResumeTests : IDisposable
         Assert.Equal(ResumeDecision.Resume, RouteResume.Find([route], Identity, new ResumePoint("3", null, null), true).Decision);
         Assert.Equal(ResumeDecision.RespawnMismatch, RouteResume.Find([route], Identity, Point, true).Decision);
     }
+
+    [Fact]
+    public void StartPlanRejoinsOneRouteAndClosesOtherResumableRoutesOfTheSameSlot()
+    {
+        var match = EndedRouteWithSegments(1);
+        var otherMap = EndedRouteWithSegments(1) with { MapSid = "Celeste/2-OldSite" };
+        var otherSlot = EndedRouteWithSegments(1) with { SaveSlot = 1 };
+        foreach (var r in new[] { match, otherMap, otherSlot }) RouteResume.MarkResumable(r, Point);
+        var plan = RouteResume.PlanStart([match, otherMap, otherSlot], Identity, Point, fromSaveData: true);
+        Assert.Equal(ResumeDecision.Resume, plan.Decision);
+        Assert.Same(match, plan.Resume);
+        Assert.Equal([otherMap], plan.Close);
+
+        var fresh = RouteResume.PlanStart([match, otherMap], Identity, Point, fromSaveData: false);
+        Assert.Null(fresh.Resume);
+        Assert.Equal(2, fresh.Close.Count);
+    }
+
+    [Fact]
+    public void DebugModeWithoutASaveSlotNeverResumesOrClosesRoutes()
+    {
+        var route = EndedRouteWithSegments(1) with { SaveSlot = -1 };
+        RouteResume.MarkResumable(route, Point);
+        var plan = RouteResume.PlanStart([route], Identity with { SaveSlot = -1 }, Point, true);
+        Assert.Null(plan.Resume);
+        Assert.Empty(plan.Close);
+    }
+
+    [Fact]
+    public void RoutesWithUnresolvedSavesOrHandoffsAreNotResumable()
+    {
+        var route = EndedRouteWithSegments(1);
+        route.SaveRequests.Add(new ReplaySaveRequest
+        {
+            ObsSessionId = route.ObsSessions[0].Id, ExpectedDirectory = workspace.VideoDirectory,
+            RequestedAtTimestamp = 500, RequestedAtUtc = DateTimeOffset.UtcNow, DeadlineUtc = DateTimeOffset.UtcNow.AddSeconds(10)
+        });
+        Assert.False(RouteResume.MarkResumable(route, Point));
+        Assert.Equal(RouteStatus.Ended, route.Status);
+
+        var withHandoff = EndedRouteWithSegments(1);
+        RouteResume.MarkResumable(withHandoff, Point);
+        withHandoff.Handoffs.Add(new LongSegmentHandoff
+        {
+            ObsSessionId = withHandoff.ObsSessions[0].Id, LifeId = Guid.NewGuid(), StartTimestamp = 0,
+            RequestedAtTimestamp = 0, Status = HandoffStatus.Interrupted
+        });
+        Assert.Equal(ResumeDecision.NoCandidate, RouteResume.Find([withHandoff], Identity, Point, true).Decision);
+    }
+
+    [Fact]
+    public void RevertRestoresResumabilityWhenCaptureNeverStarted()
+    {
+        var route = EndedRouteWithSegments(1);
+        RouteResume.MarkResumable(route, Point);
+        var session = NewSession(route);
+        RouteResume.Reopen(route, session);
+        RouteResume.Revert(route, session.Id, Point);
+        Assert.Equal(RouteStatus.Resumable, route.Status);
+        Assert.Equal(Point, route.ResumePoint);
+        Assert.Single(route.ObsSessions);
+
+        // Once something was recorded with the new session it is kept; the route then ends normally instead.
+        RouteResume.Reopen(route, session);
+        var machine = new SegmentStateMachine(route, session.Id);
+        machine.OnGameplayStable(5);
+        machine.OnEndKey(20, true);
+        RouteResume.Revert(route, session.Id, Point);
+        Assert.Equal(RouteStatus.Recording, route.Status);
+        Assert.Equal(2, route.ObsSessions.Count);
+    }
 }

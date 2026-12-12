@@ -141,3 +141,5 @@ rechelper_toast_stop_failed= OBS 输出未能停止：((0))((1))
 rechelper_toast_recovered= 自动保存已恢复
 rechelper_toast_merge_done= 成片已生成：((0))
 rechelper_toast_merge_failed= 合并失败，可在菜单重试：((0))
+rechelper_toast_resumed= 已接续上次保存的路线（已有 ((0)) 段）
+rechelper_toast_resume_mismatch= 复活位置与保存时不同，已开始新路线

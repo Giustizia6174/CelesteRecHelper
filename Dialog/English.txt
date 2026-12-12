@@ -141,3 +141,5 @@ rechelper_toast_stop_failed= OBS output did not stop: ((0))((1))
 rechelper_toast_recovered= Auto-save resumed
 rechelper_toast_merge_done= Video created: ((0))
 rechelper_toast_merge_failed= Merge failed, retry from the menu: ((0))
+rechelper_toast_resumed= Continuing the saved route (((0)) segments so far)
+rechelper_toast_resume_mismatch= Respawn point changed; starting a new route

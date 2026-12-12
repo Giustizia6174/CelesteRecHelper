@@ -6,6 +6,10 @@ public enum ResumeDecision { Resume, NoCandidate, RespawnMismatch, Ambiguous }
 
 public sealed record ResumeResult(ResumeDecision Decision, RouteManifest? Route = null);
 
+/// <summary>What to do when a route starts: rejoin at most one route, and close every other resumable route of the
+/// same save slot (the game keeps only one saved session per slot, so they can never be continued).</summary>
+public sealed record ResumePlan(ResumeDecision Decision, RouteManifest? Resume, IReadOnlyList<RouteManifest> Close);
+
 /// <summary>
 /// Save-and-quit keeps a route open as Resumable. Continuing the same save slot and map from the saved session
 /// rejoins it with a fresh OBS session; anything else starts a new route. Timestamps never cross sessions:
@@ -21,7 +25,8 @@ public static class RouteResume
     {
         ArgumentNullException.ThrowIfNull(route);
         ArgumentNullException.ThrowIfNull(point);
-        if (route.Status != RouteStatus.Ended || route.CurrentLife is not null || route.Segments.Count == 0) return false;
+        if (route.Status != RouteStatus.Ended || route.CurrentLife is not null || route.Segments.Count == 0 ||
+            !IsSettled(route)) return false;
         route.Status = RouteStatus.Resumable;
         route.ResumePoint = point;
         return true;
@@ -34,7 +39,8 @@ public static class RouteResume
         ArgumentNullException.ThrowIfNull(routes);
         ArgumentNullException.ThrowIfNull(point);
         if (!fromSaveData) return new(ResumeDecision.NoCandidate);
-        var candidates = routes.Where(r => r.Status == RouteStatus.Resumable && r.SaveSlot == identity.SaveSlot &&
+        if (identity.SaveSlot < 0) return new(ResumeDecision.NoCandidate); // debug mode has no save file
+        var candidates = routes.Where(r => r.Status == RouteStatus.Resumable && IsSettled(r) && r.SaveSlot == identity.SaveSlot &&
             r.MapSid == identity.MapSid && r.AreaMode == identity.AreaMode).ToList();
         if (candidates.Count == 0) return new(ResumeDecision.NoCandidate);
         var matching = candidates.Where(r => r.ResumePoint is { } saved && Matches(saved, point)).ToList();
@@ -45,6 +51,35 @@ public static class RouteResume
             _ => new(ResumeDecision.Ambiguous)
         };
     }
+
+    public static ResumePlan PlanStart(IEnumerable<RouteManifest> routes, RouteIdentity identity, ResumePoint point, bool fromSaveData)
+    {
+        var all = routes.ToList();
+        var found = Find(all, identity, point, fromSaveData);
+        var resume = found.Decision == ResumeDecision.Resume ? found.Route : null;
+        var close = identity.SaveSlot < 0 ? [] : all.Where(r => r.Status == RouteStatus.Resumable &&
+            r.SaveSlot == identity.SaveSlot && !ReferenceEquals(r, resume)).ToList();
+        return new(found.Decision, resume, close);
+    }
+
+    /// <summary>Undo a <see cref="Reopen"/> when capture could not start, so the route can still be resumed later.
+    /// The added session is removed only if nothing was recorded with it.</summary>
+    public static void Revert(RouteManifest route, Guid sessionId, ResumePoint point)
+    {
+        ArgumentNullException.ThrowIfNull(route);
+        if (route.AllSegments.Any(s => s.ObsSessionId == sessionId) || route.Media.Any(m => m.ObsSessionId == sessionId) ||
+            route.SaveRequests.Any(r => r.ObsSessionId == sessionId) || route.Handoffs.Any(h => h.ObsSessionId == sessionId))
+            return; // something was captured; keep the session and let the route end normally
+        route.ObsSessions.RemoveAll(s => s.Id == sessionId);
+        route.CurrentLife = null;
+        route.Status = RouteStatus.Resumable;
+        route.ResumePoint = point;
+    }
+
+    /// <summary>No save request or long-segment handoff is still unresolved; a new session can safely start.</summary>
+    public static bool IsSettled(RouteManifest route) =>
+        route.SaveRequests.All(r => r.Status != SaveRequestStatus.Pending) &&
+        route.Handoffs.All(h => h.Status is HandoffStatus.Captured or HandoffStatus.Discarded or HandoffStatus.Failed);
 
     /// <summary>Reopen a resumable route with a new OBS session. The caller persists and then starts capture.</summary>
     public static void Reopen(RouteManifest route, ObsSession session)

@@ -24,6 +24,8 @@ internal sealed class GameRecordingAdapter : IAsyncDisposable
     private Scene? toastScene;
     private StatusToastOverlay? toastOverlay;
     private bool disposed;
+    // Set by OnEnter for the level about to start; Update-triggered starts are never continues.
+    private Session? enteredFromSave;
 
     private readonly Action pollBackground;
 
@@ -57,8 +59,12 @@ internal sealed class GameRecordingAdapter : IAsyncDisposable
         Logger.Log(LogLevel.Info, "CelesteRecHelper",
             $"Level enter: {identity.MapSid} mode {identity.AreaMode}, slot {identity.SaveSlot}, " +
             $"from save {fromSaveData}, session {SessionTag(session)}, active session {SessionTag(current?.GameSession)}.");
+        enteredFromSave = fromSaveData ? session : null;
         if (CelesteRecHelperModule.Settings.Enabled) Start(session, identity);
     }
+
+    private static ResumePoint ResumePointOf(Session session) =>
+        new(session.Level ?? "", session.RespawnPoint?.X, session.RespawnPoint?.Y);
 
     private void Start(Session session, RouteIdentity identity)
     {
@@ -70,9 +76,12 @@ internal sealed class GameRecordingAdapter : IAsyncDisposable
         }
         CloseCurrent(false, Stopwatch.GetTimestamp());
         var settings = CelesteRecHelperModule.Settings;
+        var fromSave = ReferenceEquals(enteredFromSave, session);
+        enteredFromSave = null;
         var run = new RouteRun(store, mediaWorker, session, identity,
             Dialog.Clean(AreaData.Get(session.Area).Name), settings.ObsHost, settings.ObsPort,
-            settings.ObsPassword, settings.OutputDirectory, settings.CompletionTailSeconds, closing);
+            settings.ObsPassword, settings.OutputDirectory, settings.CompletionTailSeconds, closing,
+            fromSave, ResumePointOf(session));
         runs.Add(run);
         current = displayed = run;
     }
@@ -164,6 +173,7 @@ internal sealed class GameRecordingAdapter : IAsyncDisposable
         run.UseSession(session);
         if (disposition == RouteExitDisposition.Continue) return;
         run.Gate.OnExit(disposition == RouteExitDisposition.Complete);
+        if (mode == LevelExit.Mode.SaveAndQuit) run.ResumeAt = ResumePointOf(session);
         if (!run.Gate.Completing) CloseCurrent(false, Stopwatch.GetTimestamp());
     }
 
@@ -281,7 +291,10 @@ internal sealed class GameRecordingAdapter : IAsyncDisposable
     {
         private readonly ManifestStore store;
         private readonly MediaWorkerClient mediaWorker;
-        private readonly Guid routeId = Guid.NewGuid();
+        // A new route gets a fresh ID; a resumed run adopts the existing route's ID during startup, before any use.
+        private Guid routeId = Guid.NewGuid();
+        /// <summary>Set by save-and-quit: on close the route becomes resumable at this point.</summary>
+        public ResumePoint? ResumeAt { get; set; }
         private readonly CancellationTokenSource startupCancellation = new();
         private readonly Task startup;
         private ObsWebSocketClient? client;
@@ -312,7 +325,8 @@ internal sealed class GameRecordingAdapter : IAsyncDisposable
         public bool ClosedAfterCompletion { get; private set; }
 
         public RouteRun(ManifestStore store, MediaWorkerClient mediaWorker, Session gameSession, RouteIdentity identity, string name,
-            string host, int port, string password, string directory, int completionTailSeconds, Task previousClose)
+            string host, int port, string password, string directory, int completionTailSeconds, Task previousClose,
+            bool fromSaveData, ResumePoint entryPoint)
         {
             this.store = store;
             this.mediaWorker = mediaWorker;
@@ -368,11 +382,37 @@ internal sealed class GameRecordingAdapter : IAsyncDisposable
                         OutputDirectory = string.IsNullOrWhiteSpace(directory) ? diagnostics.RecordDirectory : Path.GetFullPath(directory),
                         ReplayBufferWasActive = true
                     };
-                    var route = new RouteManifest
+                    RouteManifest route;
+                    var plan = PlanResume(identity, entryPoint, fromSaveData);
+                    foreach (var stale in plan.Close)
                     {
-                        RouteId = routeId, SaveSlot = identity.SaveSlot, MapSid = identity.MapSid, MapName = name,
-                        AreaMode = identity.AreaMode, ObsSessions = [session]
-                    };
+                        RouteResume.Close(stale);
+                        try { store.Save(stale); }
+                        catch (Exception e) { Logger.Log(LogLevel.Warn, "CelesteRecHelper", $"Could not close resumable route {stale.RouteId:N}: {e.Message}"); }
+                    }
+                    if (plan.Resume is { } resumed)
+                    {
+                        routeId = resumed.RouteId;
+                        resumedFrom = resumed.ResumePoint;
+                        RouteResume.Reopen(resumed, session);
+                        route = resumed;
+                        Logger.Log(LogLevel.Info, "CelesteRecHelper", $"Route {routeId:N}: resumed from save with a new OBS session " +
+                            $"({resumed.Segments.Count} confirmed segments so far).");
+                        CelesteRecHelperModule.Toast("rechelper_toast_resumed", ToastLevel.Success, resumed.Segments.Count.ToString());
+                    }
+                    else
+                    {
+                        if (plan.Decision is ResumeDecision.RespawnMismatch or ResumeDecision.Ambiguous)
+                        {
+                            Logger.Log(LogLevel.Warn, "CelesteRecHelper", $"Continue did not match a resumable route ({plan.Decision}); starting a new route.");
+                            CelesteRecHelperModule.Toast("rechelper_toast_resume_mismatch", ToastLevel.Warning);
+                        }
+                        route = new RouteManifest
+                        {
+                            RouteId = routeId, SaveSlot = identity.SaveSlot, MapSid = identity.MapSid, MapName = name,
+                            AreaMode = identity.AreaMode, ObsSessions = [session]
+                        };
+                    }
                     createdRoute = route;
                     createdObsSession = session;
                     try { store.Save(route); }
@@ -414,7 +454,13 @@ internal sealed class GameRecordingAdapter : IAsyncDisposable
                         // when the game's own OBS connection could not finish startup cleanup.
                         if (replayGuard is not null) await replayGuard.ReleaseAsync().ConfigureAwait(false);
 
-                        if (captureStopped && createdRoute is not null && createdObsSession is not null)
+                        if (captureStopped && createdRoute is not null && createdObsSession is not null && resumedFrom is { } point)
+                        {
+                            RouteResume.Revert(createdRoute, createdObsSession.Id, point);
+                            try { store.Save(createdRoute); }
+                            catch (Exception e) { SetFailure(RecordingFailureClassifier.Classify(e, RecordingFailureStage.Manifest)); }
+                        }
+                        else if (captureStopped && createdRoute is not null && createdObsSession is not null)
                         {
                             createdObsSession.ReplayBufferWasActive = false;
                             createdObsSession.RecordingWasActive = false;
@@ -434,6 +480,20 @@ internal sealed class GameRecordingAdapter : IAsyncDisposable
                     }
                 }
             });
+        }
+
+        private ResumePoint? resumedFrom;
+
+        private ResumePlan PlanResume(RouteIdentity identity, ResumePoint point, bool fromSaveData)
+        {
+            var routes = new List<RouteManifest>();
+            foreach (var id in store.EnumerateRouteIds())
+            {
+                try { routes.Add(store.Load(id)); }
+                catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException or System.Text.Json.JsonException)
+                { Logger.Log(LogLevel.Warn, "CelesteRecHelper", $"Skipping unreadable route {id:N} while checking resume: {e.Message}"); }
+            }
+            return RouteResume.PlanStart(routes, identity, point, fromSaveData);
         }
 
         public void UseSession(Session session)
@@ -641,7 +701,7 @@ internal sealed class GameRecordingAdapter : IAsyncDisposable
             RouteManifest route;
             try { route = store.Load(routeId); }
             catch (FileNotFoundException) { return new(ReplayRecoveryStatus.NoFailure, "The empty route has already been removed."); }
-            var session = route.ObsSessions.Single();
+            var session = route.ObsSessions.Last(); // this run's session; earlier ones belong to resumed visits
             var machine = new SegmentStateMachine(route, session.Id);
             var recovered = false;
             if (actual.CompletedReplay is { } replay)
@@ -771,6 +831,22 @@ internal sealed class GameRecordingAdapter : IAsyncDisposable
                 // Keep the sole late-event observer and the ownership evidence available to manual recovery.
                 if (capture?.SaveUncertain != true && scheduler?.Snapshot.StopFailure is null)
                     await client.DisposeAsync().ConfigureAwait(false);
+            }
+            if (schedulerStoppedCleanly && !completed && ResumeAt is { } resumeAt)
+            {
+                try
+                {
+                    var saved = store.Load(routeId);
+                    if (RouteResume.MarkResumable(saved, resumeAt))
+                    {
+                        store.Save(saved);
+                        Logger.Log(LogLevel.Info, "CelesteRecHelper", $"Route {routeId:N}: resumable after save and quit at {resumeAt}.");
+                    }
+                }
+                catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException)
+                {
+                    Logger.Log(LogLevel.Warn, "CelesteRecHelper", $"Could not mark route {routeId:N} resumable: {e.Message}");
+                }
             }
             if (schedulerStoppedCleanly)
             {

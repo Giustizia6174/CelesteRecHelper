@@ -43,7 +43,9 @@ public sealed class RouteMerger(string ffmpeg, string ffprobe)
                 progress?.Invoke("rendering", index, 0.8 * index / request.Clips.Count);
                 var clip = request.Clips[index];
                 var source = sources[index];
-                var frames = Math.Max(1, (int)Math.Ceiling((clip.EndSeconds - clip.StartSeconds) / frameDuration - 0.000001));
+                // Round to the nearest whole frame. Rounding up added a cloned last frame at most seams; rounding to
+                // nearest keeps each segment within half a frame of its confirmed length without a systematic bias.
+                var frames = Math.Max(1, (int)Math.Round((clip.EndSeconds - clip.StartSeconds) / frameDuration, MidpointRounding.AwayFromZero));
                 var duration = frames * frameDuration;
                 var path = Path.Combine(normalized, $"{index + 1:000000}.mkv");
                 var arguments = new List<string> { "-hide_banner", "-loglevel", "error", "-xerror", "-copyts", "-i", clip.FilePath };

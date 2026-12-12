@@ -88,6 +88,7 @@ rechelper_route_recording= Recording
 rechelper_route_completed= Completed
 rechelper_route_ended= Ended
 rechelper_route_interrupted= Interrupted
+rechelper_route_resumable= Resumable (save and quit)
 rechelper_merge_reason_ready= Ready. Output: CelesteRecHelper/Completed inside the video directory.
 rechelper_merge_reason_recording= End the active route before merging.
 rechelper_merge_reason_empty= No confirmed segments.

@@ -3,7 +3,11 @@ using System.Text.Json.Serialization;
 
 namespace CelesteRecHelper.Core.Models;
 
-public enum RouteStatus { Recording, Completed, Ended, Interrupted }
+// Resumable: ended by save-and-quit; continuing the same save later reopens it with a new OBS session.
+public enum RouteStatus { Recording, Completed, Ended, Interrupted, Resumable }
+
+/// <summary>Where the game will put the player when the saved session is continued.</summary>
+public sealed record ResumePoint(string Level, float? RespawnX, float? RespawnY);
 public enum SegmentStatus { Recorded, Saved, SaveFailed }
 public enum MediaKind { ReplayBuffer, Recording, SegmentClip }
 public enum SegmentSliceStatus { Pending, Succeeded, Failed }
@@ -135,4 +139,6 @@ public sealed record RouteManifest
     public List<MediaAsset> Media { get; init; } = [];
     public List<ReplaySaveRequest> SaveRequests { get; init; } = [];
     public List<LongSegmentHandoff> Handoffs { get; init; } = [];
+    /// <summary>Set when the route became resumable; a continue must match it to rejoin this route.</summary>
+    public ResumePoint? ResumePoint { get; set; }
 }

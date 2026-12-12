@@ -44,7 +44,9 @@ public sealed class RouteMergeJobs(ManifestStore store)
             JobId = jobId, RouteId = route.RouteId, MapName = route.MapName, MapSid = route.MapSid,
             AreaMode = route.AreaMode, RouteCreatedAtUtc = route.CreatedAtUtc, Partial = partial, Crf = crf,
             OutputPath = outputPath,
-            Clips = route.Segments.SelectMany(segment => segment.Media.Select(reference => (segment, reference)))
+            // Capture sequence is global across resumed OBS sessions, so it orders the whole route correctly.
+            Clips = route.Segments.OrderBy(segment => segment.Sequence)
+                .SelectMany(segment => segment.Media.Select(reference => (segment, reference)))
                 .Select((part, index) => new RouteMergeClip
                 {
                     SegmentId = part.segment.Id, Sequence = index + 1,

@@ -44,7 +44,7 @@ public sealed class ManifestStore
         if (!File.Exists(manifestPath)) return false;
 
         var route = Load(routeId);
-        if (route.Status is not (RouteStatus.Ended or RouteStatus.Completed) || route.CurrentLife is not null ||
+        if (route.Status is not (RouteStatus.Ended or RouteStatus.Completed or RouteStatus.Resumable) || route.CurrentLife is not null ||
             route.Segments.Count != 0 || route.RetainedSegments.Count != 0 || route.SaveRequests.Count != 0 || route.Media.Count != 0 ||
             route.Handoffs.Any(h => h.Status is not (HandoffStatus.Captured or HandoffStatus.Discarded or HandoffStatus.Failed) ||
                 h.Status == HandoffStatus.Failed && h.StopAttempted && h.Recording is null) ||

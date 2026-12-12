@@ -88,6 +88,7 @@ rechelper_route_recording= 录制中
 rechelper_route_completed= 已通关
 rechelper_route_ended= 已结束
 rechelper_route_interrupted= 已中断
+rechelper_route_resumable= 可续录（保存退出）
 rechelper_merge_reason_ready= 可以合并。成片将保存到视频目录内的 CelesteRecHelper/Completed。
 rechelper_merge_reason_recording= 路线仍在录制，请结束路线后再合并。
 rechelper_merge_reason_empty= 没有已确认片段。

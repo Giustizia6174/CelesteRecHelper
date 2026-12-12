@@ -53,7 +53,7 @@ public sealed partial class SegmentCutter(string ffmpeg, string ffprobe)
                 ct.ThrowIfCancellationRequested();
                 try
                 {
-                    var bounds = SourceBounds(request, item, source.DurationSeconds);
+                    var bounds = SourceBounds(request, item, VideoEndSeconds(source));
                     var keyframe = keyframes.LastOrDefault(frame => frame.PresentationSeconds <= bounds.Start + 0.000001);
                     if (keyframe is null)
                         throw new InvalidDataException("No preceding video keyframe covers the logical start.");
@@ -243,6 +243,20 @@ public sealed partial class SegmentCutter(string ffmpeg, string ffprobe)
         };
         foreach (var argument in arguments) info.ArgumentList.Add(argument);
         return Process.Start(info) ?? throw new InvalidOperationException("Could not start ffmpeg.");
+    }
+
+    /// <summary>
+    /// The moment the last video frame ends: the save request lines up with the newest captured frame, not with the
+    /// container duration. Some muxers pad the container past the last frame (AAC tail, rounding), which would push
+    /// every computed position later by that amount. The container duration is the fallback for unusual files.
+    /// </summary>
+    public static double VideoEndSeconds(MediaProbeResult source)
+    {
+        var frame = FrameDuration(source);
+        var videoEnd = source.LastVideoFrameSeconds + frame;
+        return double.IsFinite(videoEnd) && videoEnd > 0 && videoEnd <= source.DurationSeconds + frame
+            ? videoEnd
+            : source.DurationSeconds;
     }
 
     private static (double Start, double End) SourceBounds(SegmentCutRequest request, SegmentCutItem item, double duration)

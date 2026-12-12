@@ -34,7 +34,7 @@ public sealed partial class SegmentCutter
             {
                 if (item.EndTimestamp <= request.SaveRequestedAtTimestamp)
                 {
-                    var bounds = SourceBounds(request, item, replay.DurationSeconds);
+                    var bounds = SourceBounds(request, item, VideoEndSeconds(replay));
                     parts.Add(await CutPartAsync(replay, request.SourceMediaId, item.StartTimestamp, item.EndTimestamp,
                         bounds.Start, bounds.End, directory, item.Sequence, "a", ct).ConfigureAwait(false));
                 }
@@ -43,7 +43,7 @@ public sealed partial class SegmentCutter
                     if (seam is not { Status: OverlapStatus.Verified, ReplaySeamSeconds: { } replaySeam, RecordingSeamSeconds: { } recordSeam })
                         throw new InvalidDataException("The long segment seam needs review: " + seam?.Explanation);
                     var seamTimestamp = request.SaveRequestedAtTimestamp +
-                        (long)Math.Round((replaySeam - replay.DurationSeconds) * request.ClockFrequency);
+                        (long)Math.Round((replaySeam - VideoEndSeconds(replay)) * request.ClockFrequency);
                     if (seamTimestamp <= item.StartTimestamp || seamTimestamp >= item.EndTimestamp)
                         throw new InvalidDataException("The verified overlap is outside this confirmed segment.");
                     var start = replaySeam - (seamTimestamp - item.StartTimestamp) / (double)request.ClockFrequency;

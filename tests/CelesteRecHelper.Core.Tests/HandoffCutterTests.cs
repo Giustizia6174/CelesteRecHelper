@@ -36,7 +36,7 @@ public sealed class HandoffCutterTests : IDisposable
         {
             RouteId = Guid.NewGuid(), ObsSessionId = Guid.NewGuid(), SaveRequestId = Guid.NewGuid(),
             SourceMediaId = Guid.NewGuid(), SourcePath = replay, OutputDirectory = workspace.VideoDirectory,
-            MapName = "长片段测试", MapSid = "test/long", ClockFrequency = 1000, SaveRequestedAtTimestamp = (long)Math.Round(replayProbe.DurationSeconds * 1000),
+            MapName = "长片段测试", MapSid = "test/long", ClockFrequency = 1000, SaveRequestedAtTimestamp = (long)Math.Round(SegmentCutter.VideoEndSeconds(replayProbe) * 1000),
             Recording = new RecordingCutSource { MediaId = Guid.NewGuid(), FilePath = recording, StartedAtTimestamp = 4000 },
             Segments = [new SegmentCutItem { SegmentId = Guid.NewGuid(), Sequence = 1, StartTimestamp = 1000, EndTimestamp = 9000 }]
         }, original);

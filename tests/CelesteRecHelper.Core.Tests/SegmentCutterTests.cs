@@ -56,6 +56,23 @@ public sealed class SegmentCutterTests : IDisposable
         Assert.Empty(Directory.EnumerateFiles(workspace.VideoDirectory, "*.lock", SearchOption.AllDirectories));
     }
 
+    [Theory]
+    [InlineData(19.387, 19.35, "60/1", 19.3667)]   // container padded ~20 ms past the last frame (AAC tail)
+    [InlineData(12.0, 11.983, "60/1", 12.0)]       // real OBS replay: container ends exactly at the last frame
+    [InlineData(4.0, 3.9, "10/1", 4.0)]
+    public void ClockMappingUsesTheEndOfTheLastVideoFrame(double container, double lastFrame, string rate, double expected)
+    {
+        var probe = new MediaProbeResult("x.mkv", 1, container, 0, lastFrame, 64, 64, "h264", rate, [], default);
+        Assert.Equal(expected, SegmentCutter.VideoEndSeconds(probe), 3);
+    }
+
+    [Fact]
+    public void ImplausibleLastFrameTimesFallBackToTheContainerDuration()
+    {
+        Assert.Equal(10.0, SegmentCutter.VideoEndSeconds(new MediaProbeResult("x.mkv", 1, 10, 0, 50, 64, 64, "h264", "60/1", [], default)));
+        Assert.Equal(10.0, SegmentCutter.VideoEndSeconds(new MediaProbeResult("x.mkv", 1, 10, 0, double.NaN, 64, 64, "h264", "60/1", [], default)));
+    }
+
     [MediaToolsFact]
     public async Task BFramesAndMultipleAudioTracksKeepTheWholeIntervalFromItsPrecedingKeyframe()
     {

@@ -16,7 +16,7 @@ Everest 录制助手：控制 OBS 回放缓存，只保存你确认的成功片�
 
 本机验证基线：Celeste 1.4.0.0、Everest 1.6662.0、.NET 8。
 
-阶段 5 已接通长片段采集、多素材切片、当前命撤销、素材引用清理和保存故障恢复。Release 构建 0 警告、0 错误，304 项测试全部通过；真实 OBS 采集、Worker 双素材切片与成片验证通过。本机已部署新版；本轮集成记录见本地 `docs/validation/2026-11-30-stage5-acceptance.md`（核查记录不入库）。游戏内按键与菜单仍需实际游玩核查。
+当前进度见 [PLAN.md](PLAN.md) 第七节；需要进游戏验证的项目和步骤见 [TESTING.md](TESTING.md)。`tools/validation/` 下有真实 OBS 崩溃测试和 Worker 长时间压测两个手动验证工具，用法见其 README。
 
 ## 打包发布
 
